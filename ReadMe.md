@@ -143,8 +143,8 @@ are logged when the script body is reached.
 - Previously declined updates are not restored automatically. The legacy
   permanent-deletion behavior is removed; use native WSUS maintenance.
 
-The repository is being renamed from `dpo007/WSUS-Approver` to
-`dpo007/WSUS-UpdateManager` as part of the 2.0 release. After the repository
+The repository is currently `dpo007/WSUS-Approver`. A rename to
+`dpo007/WSUS-UpdateManager` requires separate authorization. After any
 rename is confirmed, update existing clones rather than cloning anew:
 
 ```powershell
@@ -509,13 +509,14 @@ the intended policy. WhatIf still writes local logs and applies retention.
 The following constructs an example action and settings object only; it does
 not register, alter or start a task. The action is initially in read-only
 review mode. The script runs in 64-bit Windows PowerShell 5.1 Desktop and
-propagates its exit code to Task Scheduler.
+propagates its exit code to Task Scheduler. If the script cannot be invoked or
+its parameters cannot be bound, the wrapper reports an error and exits 1.
 
 ```powershell
 $ScriptDirectory = 'C:\Scripts\WSUS-UpdateManager'
 $PowerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
-$Arguments = '-NoLogo -NoProfile -NonInteractive -Command "& ''C:\Scripts\WSUS-UpdateManager\WSUS-UpdateManager.ps1'' -AllowedCategories X64 -NoSync -WhatIf; exit $LASTEXITCODE"'
+$Arguments = '-NoLogo -NoProfile -NonInteractive -Command "try { & ''C:\Scripts\WSUS-UpdateManager\WSUS-UpdateManager.ps1'' -AllowedCategories X64 -NoSync -WhatIf; exit $LASTEXITCODE } catch { [Console]::Error.WriteLine($_); exit 1 }"'
 
 $Action = New-ScheduledTaskAction -Execute $PowerShellPath `
     -Argument $Arguments -WorkingDirectory $ScriptDirectory
@@ -523,6 +524,13 @@ $Action = New-ScheduledTaskAction -Execute $PowerShellPath `
 $Settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Hours 4)
 ```
+
+If changing the directory, update both `$ScriptDirectory` and the quoted script
+path in `$Arguments`. Escape any apostrophe in that path by doubling it in the
+PowerShell command, and then double those apostrophes again for the outer
+single-quoted `$Arguments` string. The `-Command` form allows PowerShell
+arrays such as `-AllowedCategories X64,ARM64` or `-AllowedLanguages @()`;
+Windows PowerShell 5.1 `-File` cannot pass array-valued parameters this way.
 
 Suggested task name: `WSUS - UpdateManager`. Preserve the approved trigger
 and principal, and review settings individually rather than replacing an
