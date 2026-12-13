@@ -88,9 +88,12 @@ Use native WSUS cleanup or a complementary maintenance tool separately when serv
 ```
 
 ## 🧪 Development and Tests
-Pester 6.3.0 is a development/testing dependency only; it is not required to run WSUS-Approver. Use Windows PowerShell 5.1 as the authoritative testing environment. PowerShell 7 may also be used as a secondary compatibility check.
+Pester 6.3.0 is a development/testing dependency only; it is not required to run
+WSUS-Approver. Use Windows PowerShell 5.1 as the authoritative testing
+environment. PowerShell 7 may also be used as a secondary compatibility check.
 
-From the repository root, explicitly import the installed Pester version, report the PowerShell and Pester versions, and execute the tests:
+From the repository root, explicitly import Pester, report the PowerShell and
+Pester versions, and execute the tests:
 ```powershell
 Import-Module Pester -RequiredVersion 6.3.0 -Force
 Write-Output "PowerShell: $($PSVersionTable.PSVersion)"
