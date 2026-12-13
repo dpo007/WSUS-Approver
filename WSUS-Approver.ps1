@@ -573,6 +573,9 @@ function Get-CategoryPolicyFinding {
         $label = [regex]::Escape($permission)
         $pattern = '(?i)(?<![\p{L}\p{Nd}_])(?:update[ \t]+' + $label +
             '[ \t]+for\b|' + $label + '[ \t]+channel\b|\(' + $label + '\))'
+        if ($permission -eq 'Preview') {
+            $pattern += '|(?<![\p{L}\p{Nd}_])preview[ \t]+of[ \t]+monthly[ \t]+quality[ \t]+rollup(?![\p{L}\p{Nd}_])'
+        }
         if (($title -match $pattern -or $legacyName -match $pattern) -and
             $permission -notin $Policy.Categories) {
             $reasons += ('{0} is not allowed by the release policy.' -f $permission)
@@ -583,8 +586,8 @@ function Get-CategoryPolicyFinding {
     # Only an explicit Windows OS servicing title is treated as a host label.
     # Application and .NET binary labels do not establish host applicability.
     $osTitle = '(?i)^(?:[0-9]{4}-(?:0[1-9]|1[0-2])[ \t]+)?' +
-        '(?:Cumulative Update(?: Preview)?|Security Update|Security Only Quality Update|Update Rollup)[ \t]+for[ \t]+' +
-        '(?:Windows(?:(?:[ \t]+Server)?[ \t]+[0-9]{1,4}(?:\.[0-9]+)?)?|Microsoft server operating system)' +
+        '(?:Cumulative Update(?: Preview)?|Security Update|Security Only Quality Update|Update Rollup|Preview[ \t]+of[ \t]+Monthly[ \t]+Quality[ \t]+Rollup)[ \t]+for[ \t]+' +
+        '(?:Windows(?:[ \t]+Server[ \t]+[0-9]{1,4}(?:\.[0-9]+)?(?:[ \t]+R2)?|[ \t]+[0-9]{1,4}(?:\.[0-9]+)?)?|Microsoft server operating system)' +
         '(?:,?[ \t]+Version[ \t]+(?:[0-9]{2}H[12]|[0-9]{4}))?[ \t]+for[ \t]+'
     $hostSuffix = '(?<Host>[a-z0-9]+)-based[ \t]+Systems' +
         '(?:[ \t]+(?:\(KB[0-9]{6,8}\)(?:[ \t]+\([0-9]{5}\.[0-9]{1,5}\))?|KB[0-9]{6,8}))?[ \t]*\z'

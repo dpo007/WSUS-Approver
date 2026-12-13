@@ -1350,6 +1350,54 @@ namespace Microsoft.UpdateServices.Administration {
             $finding.Status | Should -Be $Expected
         }
 
+        It 'checks monthly rollup Preview and host permissions: <Title>' -TestCases @(
+            @{ Title = '2020-02 Preview of Monthly Quality Rollup for Windows Server 2012 for x64-based Systems (KB4537807)'; Architecture = 'X64' },
+            @{ Title = '2018-07 Preview of Monthly Quality Rollup for Windows Server 2012 R2 for x64-based Systems (KB4338831)'; Architecture = 'X64' },
+            @{ Title = '2018-07 Preview of Monthly Quality Rollup for Windows 8.1 for x86-based Systems (KB4338831)'; Architecture = 'X86' }
+        ) {
+            param($Title, $Architecture)
+            $update = New-TestUpdate -Classification $security -Products $product -Title $Title
+            $withoutPreview = Get-UpdatePolicyFinding -Update $update -Selection $selection `
+                -Policy (Get-EffectivePolicy -Categories $Architecture)
+            $withPreview = Get-UpdatePolicyFinding -Update $update -Selection $selection `
+                -Policy (Get-EffectivePolicy -Categories $Architecture, Preview)
+            $withoutPreview.Status | Should -Be 'Excluded'
+            ($withoutPreview.Reasons -join ' ') | Should -Match 'Preview is not allowed'
+            $withPreview.Status | Should -Be 'NoExclusion'
+            if ($Architecture -eq 'X86') {
+                $wrongHost = Get-UpdatePolicyFinding -Update $update -Selection $selection `
+                    -Policy (Get-EffectivePolicy -Categories X64, Preview)
+                $wrongHost.Status | Should -Be 'Excluded'
+                ($wrongHost.Reasons -join ' ') | Should -Match 'OS host architecture X86 is not allowed'
+            }
+        }
+
+        It 'checks monthly rollup labels in legacy names and keeps Beta independent' {
+            $update = New-TestUpdate -Classification $security -Products $product `
+                -Title 'Ordinary update' -LegacyName 'Preview of Monthly Quality Rollup'
+            (Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy).Status | Should -Be 'Excluded'
+            (Get-UpdatePolicyFinding -Update $update -Selection $selection `
+                -Policy (Get-EffectivePolicy -Categories X64, Preview)).Status | Should -Be 'NoExclusion'
+
+            $update.Title = '2020-02 Preview of Monthly Quality Rollup for Windows Server 2012 for x64-based Systems (KB4537807)'
+            $update.LegacyName = 'Update (Beta)'
+            (Get-UpdatePolicyFinding -Update $update -Selection $selection `
+                -Policy (Get-EffectivePolicy -Categories X64, Preview)).Status | Should -Be 'Excluded'
+            (Get-UpdatePolicyFinding -Update $update -Selection $selection `
+                -Policy (Get-EffectivePolicy -Categories X64, Preview, Beta)).Status | Should -Be 'NoExclusion'
+
+            $update.Classification = $otherClassification
+            (Get-UpdatePolicyFinding -Update $update -Selection $selection `
+                -Policy (Get-EffectivePolicy -Categories X64, Preview, Beta)).Status | Should -Be 'Excluded'
+        }
+
+        It 'preserves a monthly rollup bundle when Preview is disallowed' {
+            $update = New-TestUpdate -Classification $security -Products $product `
+                -Title '2020-02 Preview of Monthly Quality Rollup for Windows Server 2012 for x64-based Systems (KB4537807)' `
+                -Children @('child')
+            (Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy).Status | Should -Be 'Review'
+        }
+
         It 'does not bypass architecture filtering when Beta is allowed' {
             $update = New-TestUpdate -Classification $security -Products $product `
                 -Title 'Security Update for Windows 11 for arm64-based Systems (KB1234567) (Beta)'
@@ -1388,6 +1436,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Title = 'Microsoft Edge-Beta Channel Version 155 Update for x86 based Editions'; Beta = $true },
             @{ Title = 'Cumulative Update for .NET Framework 4.8 for Windows 11 for x86 (KB1234567)' },
             @{ Title = 'Fix for Preview Pane on Betaware 64 (KB640086)' },
+            @{ Title = 'Fix for Preview of Monthly Quality RollupTools' },
             @{ Title = 'Update for Windows for X64Tools-based Systems Utility (KB1234567)' }
         ) {
             param($Title, $Beta)

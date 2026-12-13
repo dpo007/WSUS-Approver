@@ -205,10 +205,11 @@ as an empty catalogue.
 ## Category filtering and shared findings
 
 Preview and Beta are independent permissions. Recognized labels such as
-`Update Preview for`, `(Preview)`, `Beta Channel`, and `(Beta)` are checked in
-the current title and legacy name. If both types are indicated, both
-permissions are required. Token boundaries prevent names such as `Betaware`
-or a `Preview Pane` from being interpreted as release labels.
+`Update Preview for`, `Preview of Monthly Quality Rollup`, `(Preview)`,
+`Beta Channel`, and `(Beta)` are checked in the current title and legacy
+name. If both types are indicated, both permissions are required. Token
+boundaries prevent names such as `Betaware` or a `Preview Pane` from being
+interpreted as release labels.
 
 For architecture, only an explicit host label in a recognized English Windows
 OS servicing title, such as `Cumulative Update for Windows 11 for
