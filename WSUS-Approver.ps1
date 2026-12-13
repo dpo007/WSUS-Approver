@@ -962,7 +962,14 @@ function Invoke-UpdateMutation {
         [hashtable]$Counts
     )
 
-    $target = '{0} [{1}]' -f $Update.Title, $Update.Id
+    $updateId = $Update.Id
+    if ($null -eq $updateId -or $updateId.UpdateId -isnot [guid] -or
+        $updateId.UpdateId -eq [guid]::Empty -or $updateId.RevisionNumber -isnot [int] -or
+        $updateId.RevisionNumber -le 0) {
+        throw ('WSUS update "{0}" does not have a valid GUID and specific revision number.' -f $Update.Title)
+    }
+
+    $target = '{0} [{1}, revision {2}]' -f $Update.Title, $updateId.UpdateId, $updateId.RevisionNumber
     $description = switch ($Action) {
         'Decline' { 'Decline update' }
         'AcceptLicense' { 'Accept update license agreement' }
@@ -1028,7 +1035,14 @@ function Invoke-WsusUpdateProcessing {
 
     foreach ($update in $updates) {
         $Counts.Evaluated++
-        $identity = '{0} [{1}]' -f $update.Title, $update.Id
+        $updateId = $update.Id
+        if ($null -eq $updateId -or $updateId.UpdateId -isnot [guid] -or
+            $updateId.UpdateId -eq [guid]::Empty -or $updateId.RevisionNumber -isnot [int] -or
+            $updateId.RevisionNumber -le 0) {
+            throw ('WSUS update "{0}" does not have a valid GUID and specific revision number.' -f $update.Title)
+        }
+
+        $identity = '{0} [{1}, revision {2}]' -f $update.Title, $updateId.UpdateId, $updateId.RevisionNumber
         $finding = Get-UpdatePolicyFinding -Update $update -Selection $Selection -Policy $Policy
         if ($null -eq $finding -or $finding.Status -notin @('Excluded', 'NoExclusion', 'Review')) {
             throw ('Invalid policy finding for update {0}.' -f $identity)

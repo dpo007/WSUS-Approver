@@ -212,7 +212,10 @@ function Get-WsusServer {
                 'Security Update for Windows 11'
             }
             $update = [pscustomobject]@{
-                Id = 'fixture-update-1'
+                Id = [pscustomobject]@{
+                    UpdateId = [guid]'aaaaaaaa-1111-2222-3333-444444444444'
+                    RevisionNumber = [int]1
+                }
                 Title = $title
                 LegacyName = ''
                 PublicationState = [Microsoft.UpdateServices.Administration.PublicationState]::Published
@@ -248,7 +251,12 @@ function Get-WsusServer {
             $update | Add-Member ScriptMethod GetRelatedUpdates {
                 param($relationship)
                 if ($this.WasRefreshed -and $env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseBundleAfterRefresh') {
-                    return ,@([pscustomobject]@{ Id = 'child-update' })
+                    return ,@([pscustomobject]@{
+                        Id = [pscustomobject]@{
+                            UpdateId = [guid]'cccccccc-1111-2222-3333-444444444444'
+                            RevisionNumber = [int]1
+                        }
+                    })
                 }
                 return ,@()
             }
@@ -302,12 +310,36 @@ function Get-WsusServer {
                 if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicensePolicyAfterRefresh') {
                     $this.Title = 'Update Preview for Windows 11'
                 }
+                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseIdentityAfterRefresh') {
+                    $this.Id.RevisionNumber = 0
+                }
             }
             $update | Add-Member ScriptMethod Approve {
                 param($action, $group)
                 Write-TestOperation ('approve-{0}-{1}' -f $action, $group.Name)
                 if ($env:WSUS_APPROVER_TEST_SCENARIO -match 'FailApprove') { throw 'Test approval failure' }
                 $this.IsApproved = $true
+            }
+            switch ($scenario) {
+                'opIdentityNullDecline' { $update.Id = $null }
+                'opIdentityEmptyGuidDecline' { $update.Id.UpdateId = [guid]::Empty }
+                'opIdentityMissingRevisionDecline' { $update.Id.PSObject.Properties.Remove('RevisionNumber') }
+                'opIdentityZeroRevisionDecline' { $update.Id.RevisionNumber = 0 }
+                'opIdentityNegativeRevisionDecline' { $update.Id.RevisionNumber = -1 }
+                'opIdentityWrongTypeDecline' { $update.Id.UpdateId = 'not-a-guid' }
+                'opDistinctDeclineIdentities' {
+                    $otherRevision = $update.PSObject.Copy()
+                    $otherRevision.Id = [pscustomobject]@{
+                        UpdateId = $update.Id.UpdateId
+                        RevisionNumber = [int]2
+                    }
+                    $otherUpdate = $update.PSObject.Copy()
+                    $otherUpdate.Id = [pscustomobject]@{
+                        UpdateId = [guid]'bbbbbbbb-1111-2222-3333-444444444444'
+                        RevisionNumber = [int]1
+                    }
+                    return ,@($update, $otherRevision, $otherUpdate)
+                }
             }
             $script:fixtureUpdate = $update
             return ,@($update)
@@ -2019,6 +2051,81 @@ namespace Microsoft.UpdateServices.Administration {
     }
 
     Describe 'Operational update processing' {
+        It 'distinguishes identical titles by update GUID and revision in logs and WhatIf targets' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'opDistinctDeclineIdentities' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-WhatIf')
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            $result.Operations | Should -Not -Contain 'decline'
+            $log = Get-Content -LiteralPath $result.LogFiles[0].FullName -Raw
+            foreach ($identity in @(
+                'Update Preview for Windows 11 [aaaaaaaa-1111-2222-3333-444444444444, revision 1]',
+                'Update Preview for Windows 11 [aaaaaaaa-1111-2222-3333-444444444444, revision 2]',
+                'Update Preview for Windows 11 [bbbbbbbb-1111-2222-3333-444444444444, revision 1]'
+            )) {
+                $escapedIdentity = [regex]::Escape($identity)
+                $log | Should -Match ('Decline candidate {0}:' -f $escapedIdentity)
+                $log | Should -Match ('Proposed operation: Decline update on {0}' -f $escapedIdentity)
+                $result.Output | Should -Match ('on target "{0}"' -f $escapedIdentity)
+            }
+            $result.Output | Should -Match 'simulated=3'
+        }
+
+        It 'fails before update processing when identity is invalid: <Scenario>' -TestCases @(
+            @{ Scenario = 'opIdentityNullDecline' },
+            @{ Scenario = 'opIdentityEmptyGuidDecline' },
+            @{ Scenario = 'opIdentityMissingRevisionDecline' },
+            @{ Scenario = 'opIdentityZeroRevisionDecline' },
+            @{ Scenario = 'opIdentityNegativeRevisionDecline' },
+            @{ Scenario = 'opIdentityWrongTypeDecline' }
+        ) {
+            param($Scenario)
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario $Scenario -ModulePath $script:fixtureModuleRoot
+
+            $result.ExitCode | Should -Be 50 -Because $result.Output
+            $result.Output | Should -Match 'valid GUID and specific revision number'
+            $result.Output | Should -Not -Match 'Proposed operation: Decline update'
+            $result.Operations | Should -Not -Contain 'decline'
+        }
+
+        It 'includes GUID and revision when preserving an update' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'opUnknown' -ModulePath $script:fixtureModuleRoot
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            $result.Output | Should -Match (
+                'Preserved Update Preview for Windows 11 \[aaaaaaaa-1111-2222-3333-444444444444, revision 1\]:'
+            )
+            $result.Operations | Should -Not -Contain 'decline'
+        }
+
+        It 'rejects invalid identity before authorizing <Action>' -TestCases @(
+            @{ Action = 'Decline' },
+            @{ Action = 'AcceptLicense' },
+            @{ Action = 'Approve' }
+        ) {
+            param($Action)
+            $update = [pscustomobject]@{
+                Title = 'Incomplete update'
+                Id = [pscustomobject]@{
+                    UpdateId = [guid]'aaaaaaaa-1111-2222-3333-444444444444'
+                    RevisionNumber = 0
+                }
+            }
+            $counts = @{ Attempted = 0; Simulated = 0 }
+            $group = [pscustomobject]@{ Name = 'Pilot' }
+
+            foreach ($simulate in @($true, $false)) {
+                { Invoke-UpdateMutation -Update $update -Group $group -Action $Action -Counts $counts `
+                    -WhatIf:$simulate -Confirm:$false } |
+                    Should -Throw '*valid GUID and specific revision number*'
+            }
+            $counts.Attempted | Should -Be 0
+            $counts.Simulated | Should -Be 0
+        }
+
         It 'synchronizes and declines a clearly excluded update with no safety veto' {
             $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opDecline' -ModulePath $script:fixtureModuleRoot `
@@ -2220,6 +2327,19 @@ namespace Microsoft.UpdateServices.Administration {
             $result.Operations | Should -Contain 'license'
             $result.Operations | Should -Not -Contain 'approve-Install-Pilot'
             $result.Output | Should -Match 'License acceptance could not be confirmed'
+        }
+
+        It 'does not approve if the update identity becomes invalid after license acceptance' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'opLicenseIdentityAfterRefresh' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot')
+
+            $result.ExitCode | Should -Be 51 -Because $result.Output
+            $result.Operations | Should -Contain 'license'
+            $result.Operations | Should -Contain 'refresh'
+            $result.Operations | Should -Not -Contain 'approve-Install-Pilot'
+            $result.Output | Should -Match 'valid GUID and specific revision number'
+            $result.Output | Should -Match 'licenses accepted=1'
         }
 
         It 'confirms and performs each required license and approval mutation separately' {
