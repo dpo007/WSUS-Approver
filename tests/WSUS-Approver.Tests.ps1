@@ -64,6 +64,12 @@ function Get-WsusServer {
     $script:testSubscription | Add-Member -MemberType ScriptMethod -Name GetSynchronizationStatus -Value {
         Write-TestOperation 'status'
         $script:statusCalls++
+        if (($env:WSUS_APPROVER_TEST_SCENARIO -eq 'deadlineInitialStatus' -and $script:statusCalls -eq 1) -or
+            ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'deadlineStartStatus' -and $script:statusCalls -eq 2) -or
+            ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'deadlinePollStatus' -and $script:statusCalls -eq 3)) {
+            # Simulate the deadline passing during this API call, without waiting.
+            $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '1'
+        }
         if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'syncFailure') {
             throw [System.Exception]::new('Test synchronization status failure')
         }
@@ -92,6 +98,9 @@ function Get-WsusServer {
     }
     $script:testSubscription | Add-Member -MemberType ScriptMethod -Name StartSynchronization -Value {
         Write-TestOperation 'start'
+        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'deadlineStartCall') {
+            $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '1'
+        }
         if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'startFailure') {
             throw [System.Exception]::new('Test synchronization start failure')
         }
@@ -100,6 +109,10 @@ function Get-WsusServer {
     $script:testSubscription | Add-Member -MemberType ScriptMethod -Name GetLastSynchronizationInfo -Value {
         Write-TestOperation 'history'
         $script:historyCalls++
+        if (($env:WSUS_APPROVER_TEST_SCENARIO -eq 'deadlineBaselineHistory' -and $script:historyCalls -eq 1) -or
+            ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'deadlineResultHistory' -and $script:historyCalls -eq 2)) {
+            $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '1'
+        }
         $id = '11111111-1111-1111-1111-111111111111'
         $result = 'Succeeded'
         if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'staleCanceled') {
@@ -154,6 +167,8 @@ Export-ModuleMember -Function Get-WsusServer, Start-Sleep
             [switch]$CheckOutputShape,
             [switch]$CheckEmptyLanguages,
             [switch]$CheckTimeout,
+            [switch]$CheckSimulatedDeadline,
+            [switch]$NoSyncForDeadline,
             [switch]$CheckPartialFailure,
             [string[]]$Arguments = @('-WsusServer', 'wsus.invalid', '-Port', '8530', '-AllowedCategories', 'X64', '-NoSync')
         )
@@ -181,12 +196,15 @@ Export-ModuleMember -Function Get-WsusServer, Start-Sleep
             }
             $ErrorActionPreference = 'Continue'
             $stderrPath = Join-Path $script:fixtureRoot 'stderr.txt'
-            if ($CheckOutputShape -or $CheckEmptyLanguages -or $CheckTimeout -or $CheckPartialFailure) {
+            if ($CheckOutputShape -or $CheckEmptyLanguages -or $CheckTimeout -or $CheckSimulatedDeadline -or $CheckPartialFailure) {
                 $wrapperPath = Join-Path $script:fixtureRoot 'CheckOutputShape.ps1'
                 @'
 param([string]$Target, [string]$Mode)
 if ($Mode -eq 'emptyLanguages') {
     . $Target -WsusServer 'wsus.invalid' -Port 8530 -AllowedCategories X64 -AllowedLanguages @() -NoSync
+}
+elseif ($Mode -eq 'deadlineNoSync') {
+    . $Target -WsusServer 'wsus.invalid' -Port 8530 -AllowedCategories X64 -NoSync
 }
 else {
     . $Target -WsusServer 'wsus.invalid' -Port 8530 -AllowedCategories X64
@@ -196,6 +214,17 @@ if ($Mode -eq 'timeout') {
     function Invoke-WsusSynchronization {
         param($Subscription, [switch]$SkipStart)
         & $syncImplementation -Subscription $Subscription -SkipStart:$SkipStart -Timeout ([timespan]::Zero)
+    }
+}
+if ($Mode -in @('deadline', 'deadlineNoSync')) {
+    $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '0'
+    $deadlineImplementation = ${function:Assert-SynchronizationDeadline}
+    function Assert-SynchronizationDeadline {
+        param($Timer, [timespan]$Timeout)
+        if ($env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED -eq '1') {
+            $Timeout = [timespan]::Zero
+        }
+        & $deadlineImplementation -Timer $Timer -Timeout $Timeout
     }
 }
 if ($Mode -eq 'partialFailure') {
@@ -213,7 +242,7 @@ if ($result.Count -ne 1 -or $result[0] -isnot [int]) {
 }
 exit $result[0]
 '@ | Set-Content -LiteralPath $wrapperPath -Encoding ASCII
-                $mode = if ($CheckEmptyLanguages) { 'emptyLanguages' } elseif ($CheckTimeout) { 'timeout' } elseif ($CheckPartialFailure) { 'partialFailure' } else { 'shape' }
+                $mode = if ($CheckEmptyLanguages) { 'emptyLanguages' } elseif ($CheckTimeout) { 'timeout' } elseif ($CheckSimulatedDeadline -and $NoSyncForDeadline) { 'deadlineNoSync' } elseif ($CheckSimulatedDeadline) { 'deadline' } elseif ($CheckPartialFailure) { 'partialFailure' } else { 'shape' }
                 $output = & $PowerShellPath -NoLogo -NoProfile -File $wrapperPath $script:fixtureScript $mode 2> $stderrPath
             }
             else {
@@ -525,6 +554,28 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $result.Operations | Should -Not -Contain 'GetUpdates'
         }
 
+        It 'returns code 41 when <Scenario> finishes after the deadline' -TestCases @(
+            @{ Scenario = 'deadlineInitialStatus'; NoSync = $true; StatusCalls = 1; HistoryCalls = 0; Starts = 0 },
+            @{ Scenario = 'deadlineBaselineHistory'; NoSync = $false; StatusCalls = 1; HistoryCalls = 1; Starts = 0 },
+            @{ Scenario = 'deadlineStartStatus'; NoSync = $false; StatusCalls = 2; HistoryCalls = 1; Starts = 0 },
+            @{ Scenario = 'deadlineStartCall'; NoSync = $false; StatusCalls = 2; HistoryCalls = 1; Starts = 1 },
+            @{ Scenario = 'deadlinePollStatus'; NoSync = $false; StatusCalls = 3; HistoryCalls = 1; Starts = 1 },
+            @{ Scenario = 'deadlineResultHistory'; NoSync = $false; StatusCalls = 3; HistoryCalls = 2; Starts = 1 }
+        ) {
+            param($Scenario, $NoSync, $StatusCalls, $HistoryCalls, $Starts)
+
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
+                -CheckSimulatedDeadline -NoSyncForDeadline:$NoSync
+
+            $result.ExitCode | Should -Be 41
+            $result.Output | Should -Not -Match 'Synchronization succeeded'
+            $result.Operations | Should -Not -Contain 'GetUpdates'
+            @($result.Operations | Where-Object { $_ -eq 'status' }).Count | Should -Be $StatusCalls
+            @($result.Operations | Where-Object { $_ -eq 'history' }).Count | Should -Be $HistoryCalls
+            @($result.Operations | Where-Object { $_ -eq 'start' }).Count | Should -Be $Starts
+        }
+
         It 'fails safely when an existing stopped sync has only ambiguous canceled history' {
             $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'staleCanceled' -ModulePath $script:fixtureModuleRoot `
@@ -609,7 +660,9 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             ($script:observedPollMilliseconds -le 5000) | Should -BeTrue
         }
 
-        It 'contains no update mutation calls during the transition' {
+        It 'temporarily prohibits update mutation calls during the transition' {
+            # Replace this blanket guard with authorization tests when legitimate
+            # update writes are implemented. The separate deletion guard remains.
             $mutationCalls = $scriptAst.FindAll({
                 param($node)
 

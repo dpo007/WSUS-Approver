@@ -104,7 +104,10 @@ The wait is bounded to **two hours**, polling at most every **10 seconds**.
 Two hours allows for a lengthy metadata sync without waiting indefinitely;
 10 seconds limits API load while providing useful progress responsiveness.
 The deadline bounds polling, not the execution time of an individual WSUS API
-call. A timeout returns 41 and does not stop the server's synchronization.
+call, which cannot be interrupted. A status or history call that returns after
+the deadline cannot lead to a new synchronization or establish success. A start
+call that returns late may already have started synchronization. A timeout
+returns 41 and does not stop the server's synchronization.
 
 Idle status alone does not establish success. The script compares the
 `ISynchronizationInfo` history identity and result with the prior history and

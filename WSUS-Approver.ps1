@@ -341,6 +341,17 @@ function Get-EffectivePolicy {
     }
 }
 
+function Assert-SynchronizationDeadline {
+    param (
+        $Timer,
+        [timespan]$Timeout
+    )
+
+    if ($Timer.Elapsed -ge $Timeout) {
+        throw (New-ExitCodeException -ExitCode 41 -Message 'Synchronization did not complete within two hours. It was not stopped.')
+    }
+}
+
 function Invoke-WsusSynchronization {
     param (
         [Parameter(Mandatory = $true)]
@@ -352,6 +363,7 @@ function Invoke-WsusSynchronization {
 
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     $status = [string]$Subscription.GetSynchronizationStatus()
+    Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
 
     if ($status -eq 'NotProcessing' -and $SkipStart) {
         Log 'NoSync: no synchronization is running; no new synchronization will be started.'
@@ -365,6 +377,7 @@ function Invoke-WsusSynchronization {
     # Capture the previous history identity before starting or waiting, so an
     # old successful result cannot be mistaken for this synchronization.
     $previous = $Subscription.GetLastSynchronizationInfo()
+    Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
     $previousId = if ($null -ne $previous) { [string]$previous.Id } else { '' }
     $previousResult = if ($null -ne $previous) { [string]$previous.Result } else { '' }
     $startedHere = $false
@@ -373,9 +386,12 @@ function Invoke-WsusSynchronization {
         # Another administrator or scheduled job may have started a sync while
         # history was being read. The WSUS start call remains the final arbiter.
         $status = [string]$Subscription.GetSynchronizationStatus()
+        Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
         if ($status -eq 'NotProcessing') {
             Log 'Starting synchronization...'
+            Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
             $null = $Subscription.StartSynchronization()
+            Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
             $startedHere = $true
         }
     }
@@ -388,13 +404,13 @@ function Invoke-WsusSynchronization {
     }
 
     while ($true) {
-        if ($timer.Elapsed -ge $Timeout) {
-            throw (New-ExitCodeException -ExitCode 41 -Message 'Synchronization did not complete within two hours. It was not stopped.')
-        }
+        Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
 
         $status = [string]$Subscription.GetSynchronizationStatus()
+        Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
         if ($status -eq 'NotProcessing') {
             $result = $Subscription.GetLastSynchronizationInfo()
+            Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
             $id = [guid]::Empty
             $hasId = $null -ne $result -and [guid]::TryParse([string]$result.Id, [ref]$id) -and $id -ne [guid]::Empty
             $isNewResult = $hasId -and (
@@ -404,6 +420,7 @@ function Invoke-WsusSynchronization {
 
             if ($isNewResult) {
                 if ([string]$result.Result -eq 'Succeeded') {
+                    Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
                     Log ('Synchronization succeeded (history ID {0}).' -f $result.Id)
                     return
                 }
