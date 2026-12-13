@@ -274,8 +274,25 @@ does not by itself establish a production release.
 Inferring a host requires a recognized current Microsoft Update title and
 matching KB metadata, even when the release type is independently verified.
 `LegacyName` can corroborate or contradict a hint, but cannot establish host
-applicability alone. A nonmatching host title cannot prove exclusion. Name
-evidence is not a client applicability check.
+applicability alone. A nonmatching title alone cannot establish exclusion.
+`Ineligible` may result when a single explicit `-based Systems` host in a
+recognized Windows OS servicing title is outside the configured architectures.
+This requires a concrete revision, Microsoft Update origin, matching KB and
+release classification, no conflicting evidence, and an empty result from
+the supported [`GetRelatedUpdates(UpdatesBundledByThisUpdate)`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms747148(v=vs.85))
+read. Bundled children or unavailable bundle evidence leave this inference
+unresolved. This exclusion rule does not apply to .NET Framework or application
+binary labels. An architecture inference is not a client applicability check,
+and `Ineligible` never independently authorizes declination.
+
+Microsoft's [enterprise update naming guidance](https://techcommunity.microsoft.com/blog/windows-itpro-blog/simplified-windows-update-titles/4465287)
+shows a WSUS title with an OS build after the KB, as in
+[KB5143578](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5143578).
+The parser permits one optional numeric `(build.revision)` there, only in
+the recognized OS host form. Architecture still comes from the explicit host
+qualifier, never from the build. The shorter client-facing title without
+a host qualifier remains unresolved. [`IUpdate.Title`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752003(v=vs.85))
+is localized; no live WSUS revisions were sampled.
 
 Optional independently verified facts must identify the exact update by
 `UpdateId` (non-empty GUID) and `RevisionNumber` (positive integer). Missing,

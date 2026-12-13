@@ -637,13 +637,16 @@ function Get-WindowsServicingTitle {
         '(?:(?<Framework>\.NET Framework[ \t]+[0-9]+(?:\.[0-9]+){1,2}(?:[ \t]+and[ \t]+[0-9]+(?:\.[0-9]+){1,2})?)[ \t]+for[ \t]+)?' +
         '(?<Platform>Windows(?:(?:[ \t]+Server)?[ \t]+[0-9]{1,4}(?:\.[0-9]+)?)?|Microsoft server operating system)' +
         '(?:,?[ \t]+Version[ \t]+(?:[0-9]{2}H[12]|[0-9]{4}))?[ \t]+' +
-        'for[ \t]+(?<Architecture>[\p{L}\p{Nd}_]+)(?<HostSuffix>-based[ \t]+Systems)?(?:[ \t]+(?:\(KB(?<KB>[0-9]{6,8})\)|KB(?<KB>[0-9]{6,8})))?[ \t]*$'
-    if ($Title -match $pattern -and ($Matches.HostSuffix -or $Matches.Framework)) {
+        'for[ \t]+(?<Architecture>[\p{L}\p{Nd}_]+)(?<HostSuffix>-based[ \t]+Systems)?' +
+        '(?:[ \t]+(?:\(KB(?<KB>[0-9]{6,8})\)(?:[ \t]+\((?<OsBuild>[0-9]{5}\.[0-9]{1,5})\))?|KB(?<KB>[0-9]{6,8})))?[ \t]*\z'
+    if ($Title -match $pattern -and ($Matches.HostSuffix -or $Matches.Framework) -and
+        (-not $Matches.OsBuild -or ($Matches.HostSuffix -and -not $Matches.Framework))) {
         return [pscustomobject]@{
             Kind = $Matches.Kind
             Platform = $Matches.Platform
             Architecture = $Matches.Architecture.ToUpperInvariant()
             KnowledgeBaseArticle = $Matches.KB
+            IsArchitectureSpecificOsServicing = [bool]($Matches.HostSuffix -and -not $Matches.Framework -and $Matches.Platform -ne 'Windows')
         }
     }
 }
@@ -725,6 +728,7 @@ function Get-WsusUpdateCategoryMetadata {
         TitleArticle = $titleArticle
         HasMatchingArticle = $hasMatchingArticle
         TitleHostArchitecture = $servicing.Architecture
+        IsArchitectureSpecificOsServicing = $servicing.IsArchitectureSpecificOsServicing
         InferredReleaseType = $inferredRelease
     }
 }
@@ -736,7 +740,8 @@ function Get-CategoryEligibility {
         [string]$LegacyName,
         [hashtable]$VerifiedMetadata = @{},
         [string]$InferredReleaseType,
-        [bool]$AllowHostNameHints = $true
+        [bool]$AllowHostNameHints = $true,
+        [switch]$AllowCatalogueHostExclusion
     )
 
     $knownArchitectures = @('X64', 'X86', 'ARM64', 'IA64')
@@ -817,10 +822,19 @@ function Get-CategoryEligibility {
         }
     }
     elseif ($AllowHostNameHints -and ($null -eq $VerifiedMetadata -or -not $VerifiedMetadata.ContainsKey('HostArchitectures')) -and
-        $nameHints.HostArchitectures.Count -eq 1 -and $nameHints.HostArchitectures[0] -in $allowedArchitectures) {
-        $matchingArchitectures = $nameHints.HostArchitectures
+        $nameHints.HostArchitectures.Count -eq 1 -and
+        ($nameHints.HostArchitectures[0] -in $allowedArchitectures -or
+            ($AllowCatalogueHostExclusion -and $nameHints.HostArchitectures[0] -in $knownArchitectures))) {
+        $catalogueArchitecture = $nameHints.HostArchitectures[0]
         $hostSource = 'CatalogueInference'
-        $reasons += ('An explicit host name hint matches: {0}.' -f $matchingArchitectures[0])
+        if ($catalogueArchitecture -in $allowedArchitectures) {
+            $matchingArchitectures = $nameHints.HostArchitectures
+            $reasons += ('An explicit host name hint matches: {0}.' -f $catalogueArchitecture)
+        }
+        else {
+            $reasons += ('Corroborated Windows OS servicing host {0} is not allowed by the architecture policy.' -f $catalogueArchitecture)
+            $excluded = $true
+        }
     }
     else {
         $reasons += 'Host applicability is unresolved; name hints cannot establish neutrality or exclude other architectures.'
@@ -876,12 +890,54 @@ function Get-WsusUpdateCategoryEligibility {
 
     $allowHostHint = $catalogue.UpdateSource -eq 'MicrosoftUpdate' -and
         $catalogue.HasMatchingArticle -and [bool]$catalogue.TitleHostArchitecture
+    $bundleStatus = 'NotChecked'
+    $bundleIssue = $null
+    $missingObject = $null
+
+    # A positive host hint does not establish an exhaustive host set. Only
+    # a corroborated OS servicing title with no bundled children can exclude.
+    if (-not $bindingIssue -and $allowHostHint -and $catalogue.IsArchitectureSpecificOsServicing -and
+        $catalogue.InferredReleaseType -and $catalogue.TitleHostArchitecture -in @('X64', 'X86', 'ARM64', 'IA64') -and
+        $catalogue.TitleHostArchitecture -notin $Policy.Categories -and
+        ($null -eq $boundMetadata -or -not $boundMetadata.ContainsKey('HostArchitectures'))) {
+        $bundledUpdates = $null
+        try {
+            $bundledUpdates = $Update.GetRelatedUpdates('UpdatesBundledByThisUpdate')
+        }
+        catch {
+            $cause = $_.Exception.GetBaseException()
+            if ($cause.GetType().FullName -ne 'Microsoft.UpdateServices.Administration.WsusObjectNotFoundException') {
+                throw
+            }
+            $missingObject = [pscustomobject]@{ Read = 'bundled child updates'; Message = $cause.Message }
+        }
+
+        if ($missingObject) {
+            $bundleStatus = 'Unresolved'
+            $bundleIssue = 'A WSUS object was not found while reading bundled child updates; preserve for review.'
+        }
+        elseif ($bundledUpdates -isnot [System.Collections.IList]) {
+            $bundleStatus = 'Unresolved'
+            $bundleIssue = 'WSUS did not return a bundled child update collection; preserve for review.'
+        }
+        elseif ($bundledUpdates.Count -gt 0) {
+            $bundleStatus = 'HasChildren'
+            $bundleIssue = 'The update bundles child updates; the title does not establish all supported hosts.'
+        }
+        else {
+            $bundleStatus = 'NoChildren'
+        }
+    }
+
     $finding = Get-CategoryEligibility -Policy $Policy -Title $catalogue.Title -LegacyName $catalogue.LegacyName `
         -VerifiedMetadata $boundMetadata -InferredReleaseType $catalogue.InferredReleaseType `
-        -AllowHostNameHints:$allowHostHint
+        -AllowHostNameHints:$allowHostHint -AllowCatalogueHostExclusion:($bundleStatus -eq 'NoChildren')
     $finding.Evidence.Catalogue = $catalogue
-    if ($bindingIssue) {
-        return New-PolicyFinding -Status 'Indeterminate' -Reasons (@($bindingIssue) + $finding.Reasons) -Evidence $finding.Evidence
+    $finding.Evidence.BundleStatus = $bundleStatus
+    $finding.Evidence.MissingObject = $missingObject
+    $readIssues = @($bindingIssue, $bundleIssue | Where-Object { $_ })
+    if ($readIssues.Count -gt 0) {
+        return New-PolicyFinding -Status 'Indeterminate' -Reasons ($readIssues + $finding.Reasons) -Evidence $finding.Evidence
     }
 
     return $finding

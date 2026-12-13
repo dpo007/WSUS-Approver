@@ -1206,9 +1206,18 @@ namespace Microsoft.UpdateServices.Administration {
                     LegacyName = $LegacyName
                     UpdateSource = $Source
                     KnowledgebaseArticles = $knowledgeBase
+                    BundledUpdates = @()
                 }
                 $update | Add-Member ScriptMethod GetUpdateCategories { return ,$this.Categories }
                 $update | Add-Member ScriptMethod GetUpdateClassification { return $this.Classification }
+                $update | Add-Member ScriptMethod GetRelatedUpdates {
+                    param($Relationship)
+
+                    if ($Relationship -ne 'UpdatesBundledByThisUpdate') {
+                        throw "Unexpected fixture relationship: $Relationship"
+                    }
+                    return ,$this.BundledUpdates
+                }
                 return $update
             }
 
@@ -1483,6 +1492,7 @@ namespace Microsoft.UpdateServices.Administration {
 
                 It 'infers production and host applicability from a corroborated <ProductName> security release' -TestCases @(
                     @{ ProductName = 'Windows client'; Title = '2025-02 Cumulative Update for Windows 11 Version 24H2 for x64-based Systems (KB5051987)'; KB = '5051987' },
+                    @{ ProductName = 'Windows client with OS build'; Title = '2026-12 Cumulative Update for Windows 11, version 26H1 for x64-based Systems (KB5143578) (28000.3782)'; KB = '5143578' },
                     @{ ProductName = 'Windows Server'; Title = '2025-02 Cumulative Update for Microsoft server operating system, version 22H2 for x64-based Systems (KB5051979)'; KB = '5051979' },
                     @{ ProductName = 'Windows security-only package'; Title = '2023-01 Security Only Quality Update for Windows Server 2012 for x64-based Systems (KB5022343)'; KB = '5022343' },
                     @{ ProductName = '.NET Framework for Windows'; Title = '2026-05 Cumulative Update for .NET Framework 3.5 and 4.8.1 for Windows 11, version 25H2 for x64 (KB5087051)'; KB = '5087051' }
@@ -1503,11 +1513,81 @@ namespace Microsoft.UpdateServices.Administration {
                     $evidence.Catalogue.RevisionNumber | Should -Be $update.Id.RevisionNumber
                 }
 
-                It 'accepts corroborated <ProductName> previews only with Preview and a compatible host' -TestCases @(
-                    @{ ProductName = 'Windows Server'; Title = '2025-05 Cumulative Update Preview for Microsoft server operating system version 21H2 for x64-based Systems (KB5061906)'; KB = '5061906' },
-                    @{ ProductName = '.NET Framework'; Title = '2026-01 Cumulative Update Preview for .NET Framework 3.5 and 4.8.1 for Windows 11, version 25H2 for x64 (KB5074828)'; KB = '5074828' }
+                It 'excludes a corroborated Windows <Architecture> servicing package under an X64-only policy' -TestCases @(
+                    @{ Architecture = 'X86'; Title = '2025-10 Cumulative Update for Windows 10 Version 22H2 for x86-based Systems (KB5066791)'; KB = '5066791' },
+                    @{ Architecture = 'ARM64'; Title = '2026-12 Cumulative Update for Windows 11, version 25H2 for arm64-based Systems (KB5135566) (26200.10248)'; KB = '5135566' }
                 ) {
-                    param($Title, $KB)
+                    param($Architecture, $Title, $KB)
+
+                    $update = New-TestUpdate -Classification $catalogueSecurity -Products $product -Title $Title -Articles $KB
+                    $outsidePolicy = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64)
+                    $insidePolicy = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64, $Architecture)
+
+                    $outsidePolicy.Status | Should -Be 'Ineligible'
+                    $outsidePolicy.Evidence.Category.Evidence.BundleStatus | Should -Be 'NoChildren'
+                    $outsidePolicy.Evidence.Category.Evidence.HostSource | Should -Be 'CatalogueInference'
+                    $outsidePolicy.Evidence.Category.Evidence.MatchingArchitectures | Should -BeNullOrEmpty
+                    $outsidePolicy.Reasons | Should -Contain "Corroborated Windows OS servicing host $Architecture is not allowed by the architecture policy."
+                    $insidePolicy.Status | Should -Be 'Eligible'
+                    $insidePolicy.Evidence.Category.Evidence.BundleStatus | Should -Be 'NotChecked'
+                }
+
+                It 'retains uncertainty for a nonmatching OS title with <Case>' -TestCases @(
+                    @{ Case = 'bundled children'; Children = @('child'); Status = 'HasChildren' },
+                    @{ Case = 'an unavailable bundle collection'; Children = $null; Status = 'Unresolved' },
+                    @{ Case = 'a conflicting legacy host'; Children = @(); Status = 'NoChildren'; Legacy = '2025-10 Cumulative Update for Windows 10 Version 22H2 for x64-based Systems (KB5066791)' }
+                ) {
+                    param($Children, $Status, $Legacy)
+
+                    $update = New-TestUpdate -Classification $catalogueSecurity -Products $product -Articles '5066791' `
+                        -Title '2025-10 Cumulative Update for Windows 10 Version 22H2 for x86-based Systems (KB5066791)' -LegacyName $Legacy
+                    $update.BundledUpdates = $Children
+                    $finding = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64)
+
+                    $finding.Status | Should -Be 'Indeterminate'
+                    $finding.Evidence.Category.Evidence.BundleStatus | Should -Be $Status
+                    $finding.Evidence.Category.Evidence.HostSource | Should -Be 'Unresolved'
+                }
+
+                It 'preserves a missing bundle object but propagates systemic errors during the same read' {
+                    $update = New-TestUpdate -Classification $catalogueSecurity -Products $product -Articles '5066791' `
+                        -Title '2025-10 Cumulative Update for Windows 10 Version 22H2 for x86-based Systems (KB5066791)'
+                    $update | Add-Member NoteProperty BundleError ([Microsoft.UpdateServices.Administration.WsusObjectNotFoundException]::new('Fixture revision disappeared'))
+                    $update | Add-Member ScriptMethod GetRelatedUpdates { throw $this.BundleError } -Force
+                    $policy = Get-EffectivePolicy -Categories X64
+                    $finding = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection -Policy $policy
+
+                    $finding.Status | Should -Be 'Indeterminate'
+                    $finding.Evidence.Category.Evidence.MissingObject.Message | Should -Be 'Fixture revision disappeared'
+
+                    $update.BundleError = [System.Net.WebException]::new('Fixture connection failed')
+                    { Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection -Policy $policy } |
+                        Should -Throw '*Fixture connection failed*'
+                }
+
+                It 'does not treat <Case> as an architecture-specific servicing title' -TestCases @(
+                    @{ Case = 'a simplified client title'; Title = '2026-12 Security Update (KB5143578) (28000.3782)' },
+                    @{ Case = 'an extra architecture qualifier'; Title = '2026-12 Cumulative Update for Windows 11, version 26H1 for arm64-based Systems (KB5143578) (28000.3782) or x64' },
+                    @{ Case = 'a non-build suffix'; Title = '2026-12 Cumulative Update for Windows 11, version 26H1 for arm64-based Systems (KB5143578) (28000.preview)' }
+                ) {
+                    param($Title)
+
+                    $update = New-TestUpdate -Classification $catalogueSecurity -Products $product -Title $Title -Articles '5143578'
+                    $finding = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64)
+
+                    $finding.Status | Should -Be 'Indeterminate'
+                    $finding.Evidence.Category.Evidence.NameHints.HostArchitectures | Should -BeNullOrEmpty
+                }
+
+                It 'accepts corroborated <ProductName> previews only with Preview and a compatible host' -TestCases @(
+                    @{ ProductName = 'Windows Server'; Title = '2025-05 Cumulative Update Preview for Microsoft server operating system version 21H2 for x64-based Systems (KB5061906)'; KB = '5061906'; HostMismatch = 'Ineligible' },
+                    @{ ProductName = '.NET Framework'; Title = '2026-01 Cumulative Update Preview for .NET Framework 3.5 and 4.8.1 for Windows 11, version 25H2 for x64 (KB5074828)'; KB = '5074828'; HostMismatch = 'Indeterminate' }
+                ) {
+                    param($Title, $KB, $HostMismatch)
 
                     $update = New-TestUpdate -Classification $catalogueUpdates -Products $product -Title $Title -Articles $KB
                     $previewPolicy = Get-EffectivePolicy -Categories X64, Preview
@@ -1521,7 +1601,7 @@ namespace Microsoft.UpdateServices.Administration {
                     $allowed.Status | Should -Be 'Eligible'
                     $allowed.Evidence.Category.Evidence.ReleaseTypes | Should -Be 'Preview'
                     $denied.Status | Should -Be 'Ineligible'
-                    $wrongHost.Status | Should -Not -Be 'Eligible'
+                    $wrongHost.Status | Should -Be $HostMismatch
                 }
 
                 It 'recognizes the Edge Beta channel but does not equate its x86 edition with an x86 host' {
