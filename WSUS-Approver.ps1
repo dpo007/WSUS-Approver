@@ -8,8 +8,11 @@
     reads the current subscription after synchronization handling. The internal
     subscription evaluator requires a selected classification and at least one
     selected product (directly or through its family or company). Unresolved
-    metadata and WSUS infrastructure updates are preserved for review. These
-    findings are not update actions or an operational policy simulation. It
+    metadata and WSUS infrastructure updates are preserved for review. The
+    internal category evaluator checks release permissions before host
+    architecture and retains uncertain metadata. Neither evaluator is run
+    against the catalogue by this command. Their findings are not update
+    actions or an operational policy simulation. The command
     returns exit code 50 rather than reporting incomplete policy work as success.
     It never deletes update metadata or content.
     Requires Windows PowerShell 5.1 Desktop in a 64-bit process and the UpdateServices module.
@@ -27,6 +30,11 @@
 .PARAMETER AllowedCategories
     Required architecture permissions: X64, X86, ARM64 or IA64. Preview and Beta
     are optional independent release-type permissions, not architectures.
+    The internal evaluator requires both permissions when both types apply.
+    Host applicability is distinct from a package's binary architecture.
+    Verified architecture-neutral packages do not require a particular host
+    architecture. Unresolved evidence is preserved for review, not accepted
+    as production or neutral. Runtime update processing is still gated.
 
 .PARAMETER AllowedLanguages
     Intended language permissions, defaulting to en-us and en-gb. An explicitly
@@ -101,6 +109,12 @@
     .\WSUS-Approver.ps1 -AllowedCategories X64 -Confirm
 
     Requests native PowerShell confirmation before starting synchronization.
+
+.EXAMPLE
+    .\WSUS-Approver.ps1 -AllowedCategories X64, Beta -NoSync
+
+    Configures X64 host and Beta permissions, not Preview. Skips a new
+    synchronization and still stops at the exit-code-50 policy gate.
 #>
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param (
@@ -583,6 +597,160 @@ function Get-SubscriptionEligibility {
         ProductPaths = $Metadata.ProductPaths
         MatchedCategoryIds = @($matchedIds.Keys | Sort-Object)
         IsInfrastructure = $Metadata.IsInfrastructure
+    }
+}
+
+function Get-CategoryNameHints {
+    param ([string]$Title, [string]$LegacyName)
+
+    # Use a known Windows update title form, not arbitrary prose ending in
+    # "for x64-based Systems" (which could describe a limitation or a fix).
+    $hostPattern = '^(?:[0-9]{4}-[0-9]{2}[ \t]+)?(?:Cumulative Update(?: Preview)?|Security Update|Update Rollup)[ \t]+for[ \t]+' +
+        'Windows(?:[ \t]+Server)?(?:[ \t]+[0-9]{1,4}(?:\.[0-9]+)?)?(?:[ \t]+Version[ \t]+(?:[0-9]{2}H[12]|[0-9]{4}))?[ \t]+' +
+        'for[ \t]+(?<Architecture>[\p{L}\p{Nd}_]+)-based[ \t]+systems(?:[ \t]+(?:\(KB[0-9]+\)|KB[0-9]+))?[ \t]*$'
+    $releaseTypes = @()
+    $hostArchitectures = @()
+    foreach ($name in @($Title, $LegacyName)) {
+        if ($name -match '(?<![\p{L}\p{Nd}_])(?:update[ \t]+preview[ \t]+for\b|preview[ \t]+channel\b|\(preview\))') {
+            $releaseTypes += 'Preview'
+        }
+        if ($name -match '(?<![\p{L}\p{Nd}_])(?:update[ \t]+beta[ \t]+for\b|beta[ \t]+channel\b|\(beta\))') {
+            $releaseTypes += 'Beta'
+        }
+
+        if ($name -match $hostPattern) {
+            $hostArchitectures += $Matches.Architecture.ToUpperInvariant()
+        }
+    }
+
+    return @{
+        ReleaseTypes = @($releaseTypes | Select-Object -Unique)
+        HostArchitectures = @($hostArchitectures | Select-Object -Unique)
+    }
+}
+
+function Get-CategoryEligibility {
+    param (
+        [hashtable]$Policy,
+        [string]$Title,
+        [string]$LegacyName,
+        [hashtable]$VerifiedMetadata = @{}
+    )
+
+    $knownArchitectures = @('X64', 'X86', 'ARM64', 'IA64')
+    $allowedArchitectures = @($Policy.Categories | Where-Object { $_ -in $knownArchitectures })
+    if (-not $allowedArchitectures) {
+        throw 'Category eligibility requires a policy with at least one supported architecture.'
+    }
+
+    # These facts describe the current revision and are supplied separately;
+    # they are not properties of WSUS IUpdate or inferred from package names.
+    $nameHints = Get-CategoryNameHints -Title $Title -LegacyName $LegacyName
+    $releaseTypes = @(foreach ($type in $VerifiedMetadata.ReleaseTypes) { $type })
+    $hostArchitectures = @(foreach ($architecture in $VerifiedMetadata.HostArchitectures) { $architecture })
+    $reasons = @()
+    $uncertain = $false
+    $excluded = $false
+
+    $unknownReleaseTypes = @($releaseTypes | Where-Object { $_ -isnot [string] -or $_ -notin @('Production', 'Preview', 'Beta') })
+    $conflictingReleaseTypes = 'Production' -in $releaseTypes -and ($releaseTypes -contains 'Preview' -or $releaseTypes -contains 'Beta')
+    if ($releaseTypes.Count -eq 0) {
+        $reasons += 'Release type is unverified; update names do not establish production or a complete release classification.'
+        $uncertain = $true
+    }
+    elseif ($unknownReleaseTypes.Count -gt 0 -or $conflictingReleaseTypes) {
+        $reasons += 'Verified release metadata contains unknown or conflicting release types.'
+        $uncertain = $true
+    }
+    elseif ($nameHints.ReleaseTypes | Where-Object { $_ -notin $releaseTypes }) {
+        $reasons += 'A release-type name hint conflicts with the verified release types.'
+        $uncertain = $true
+    }
+
+    foreach ($permission in @('Preview', 'Beta')) {
+        if (($permission -in $releaseTypes -or $permission -in $nameHints.ReleaseTypes) -and $permission -notin $Policy.Categories) {
+            $reasons += ('Release evidence indicates {0}, but {0} permission is not allowed.' -f $permission)
+            $excluded = $true
+        }
+    }
+
+    # Evaluate host evidence even when release filtering failed so a future
+    # consumer cannot mistake a known release mismatch for safe declination.
+    $knownHostValues = $knownArchitectures + 'Neutral'
+    $unknownHostValues = @($hostArchitectures | Where-Object { $_ -isnot [string] -or $_ -notin $knownHostValues })
+    $neutral = 'Neutral' -in $hostArchitectures
+    $matchingArchitectures = @($allowedArchitectures | Where-Object { $_ -in $hostArchitectures })
+
+    if ($unknownHostValues.Count -gt 0 -or ($neutral -and ($hostArchitectures | Where-Object { $_ -ne 'Neutral' }))) {
+        $reasons += 'Verified host metadata contains unknown or conflicting architectures.'
+        $uncertain = $true
+    }
+    elseif ($hostArchitectures.Count -gt 0) {
+        if ($nameHints.HostArchitectures | Where-Object { $_ -notin $hostArchitectures }) {
+            $reasons += 'A host architecture name hint conflicts with the verified host applicability.'
+            $uncertain = $true
+        }
+        if ($neutral) {
+            $reasons += 'Verified architecture-neutral package.'
+        }
+        elseif ($matchingArchitectures.Count -gt 0) {
+            $reasons += ('Verified host applicability matches: {0}.' -f ($matchingArchitectures -join ', '))
+        }
+        else {
+            $reasons += 'No verified supported host architecture is allowed.'
+            $excluded = $true
+        }
+    }
+    elseif ($nameHints.HostArchitectures.Count -eq 1 -and $nameHints.HostArchitectures[0] -in $allowedArchitectures) {
+        $matchingArchitectures = $nameHints.HostArchitectures
+        $reasons += ('An explicit host name hint matches: {0}.' -f $matchingArchitectures[0])
+    }
+    else {
+        $reasons += 'Host applicability is unresolved; name hints cannot establish neutrality or exclude other architectures.'
+        $uncertain = $true
+    }
+
+    $status = 'Eligible'
+    if ($uncertain) {
+        $status = 'Indeterminate'
+    }
+    elseif ($excluded) {
+        $status = 'Ineligible'
+    }
+
+    return New-PolicyFinding -Status $status -Reasons $reasons -Evidence @{
+        ReleaseTypes = $releaseTypes
+        HostArchitectures = $hostArchitectures
+        PackageArchitectures = $VerifiedMetadata.PackageArchitectures
+        NameHints = $nameHints
+        MatchingArchitectures = $matchingArchitectures
+    }
+}
+
+function Get-UpdatePolicyEligibility {
+    param (
+        $Update,
+        [hashtable]$Selection,
+        [hashtable]$Policy,
+        [hashtable]$VerifiedCategoryMetadata
+    )
+
+    $subscriptionMetadata = Get-WsusUpdateSubscriptionMetadata -Update $Update -Selection $Selection
+    $subscription = Get-SubscriptionEligibility -Selection $Selection -Metadata $subscriptionMetadata
+    $category = Get-CategoryEligibility -Policy $Policy -Title $Update.Title -LegacyName $Update.LegacyName `
+        -VerifiedMetadata $VerifiedCategoryMetadata
+
+    $status = 'Eligible'
+    if ('Indeterminate' -in @($subscription.Status, $category.Status)) {
+        $status = 'Indeterminate'
+    }
+    elseif ('Ineligible' -in @($subscription.Status, $category.Status)) {
+        $status = 'Ineligible'
+    }
+
+    return New-PolicyFinding -Status $status -Reasons ($subscription.Reasons + $category.Reasons) -Evidence @{
+        Subscription = $subscription
+        Category = $category
     }
 }
 

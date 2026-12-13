@@ -1172,16 +1172,25 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
                 return Get-WsusSubscriptionSelection -Wsus $server
             }
 
-            function Get-TestSubscriptionFinding {
-                param($Selection, $Classification, [object[]]$Products = @(), $Infrastructure = $false)
+            function New-TestUpdate {
+                param($Classification, [object[]]$Products = @(), $Infrastructure = $false, [string]$Title)
 
                 $update = [pscustomobject]@{
                     Categories = $Products
                     Classification = $Classification
                     IsWsusInfrastructureUpdate = $Infrastructure
+                    Title = $Title
+                    LegacyName = $null
                 }
                 $update | Add-Member ScriptMethod GetUpdateCategories { return ,$this.Categories }
                 $update | Add-Member ScriptMethod GetUpdateClassification { return $this.Classification }
+                return $update
+            }
+
+            function Get-TestSubscriptionFinding {
+                param($Selection, $Classification, [object[]]$Products = @(), $Infrastructure = $false)
+
+                $update = New-TestUpdate -Classification $Classification -Products $Products -Infrastructure $Infrastructure
                 $metadata = Get-WsusUpdateSubscriptionMetadata -Update $update -Selection $Selection
                 return Get-SubscriptionEligibility -Selection $Selection -Metadata $metadata
             }
@@ -1315,6 +1324,58 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $finding[0].Reasons | Should -Contain $Reason
             $finding[0].Reasons | Should -Contain 'Classification is selected.'
         }
+
+        Describe 'Combined category eligibility' {
+            It 'composes subscription <Subscription> and category <Category> as <Expected>' -TestCases @(
+                @{ Subscription = 'Eligible'; Category = 'Eligible'; Expected = 'Eligible' },
+                @{ Subscription = 'Ineligible'; Category = 'Eligible'; Expected = 'Ineligible' },
+                @{ Subscription = 'Eligible'; Category = 'Ineligible'; Expected = 'Ineligible' },
+                @{ Subscription = 'Ineligible'; Category = 'Ineligible'; Expected = 'Ineligible' },
+                @{ Subscription = 'Eligible'; Category = 'Indeterminate'; Expected = 'Indeterminate' },
+                @{ Subscription = 'Indeterminate'; Category = 'Eligible'; Expected = 'Indeterminate' },
+                @{ Subscription = 'Ineligible'; Category = 'Indeterminate'; Expected = 'Indeterminate' },
+                @{ Subscription = 'Indeterminate'; Category = 'Ineligible'; Expected = 'Indeterminate' },
+                @{ Subscription = 'Indeterminate'; Category = 'Indeterminate'; Expected = 'Indeterminate' }
+            ) {
+                param($Subscription, $Category, $Expected)
+
+                $policy = Get-EffectivePolicy -Categories X64
+                $classification = switch ($Subscription) {
+                    'Eligible' { $security }
+                    'Ineligible' { $otherClassification }
+                    'Indeterminate' { $null }
+                }
+                $update = New-TestUpdate -Classification $classification -Products $product
+                $metadata = switch ($Category) {
+                    'Eligible' { @{ ReleaseTypes = 'Production'; HostArchitectures = 'X64' } }
+                    'Ineligible' { @{ ReleaseTypes = 'Beta'; HostArchitectures = 'X64' } }
+                    'Indeterminate' { @{ ReleaseTypes = 'Production' } }
+                }
+
+                $findings = @(Get-UpdatePolicyEligibility -Update $update -Selection $selected -Policy $policy `
+                    -VerifiedCategoryMetadata $metadata)
+                $findings.Count | Should -Be 1
+                $finding = $findings[0]
+                $finding.Status | Should -Be $Expected
+                $finding.Evidence.Subscription.Status | Should -Be $Subscription
+                $finding.Evidence.Category.Status | Should -Be $Category
+                foreach ($reason in $finding.Evidence.Subscription.Reasons + $finding.Evidence.Category.Reasons) {
+                    $finding.Reasons | Should -Contain $reason
+                }
+            }
+
+            It 'does not promote an update based on a host title without verified release metadata' {
+                $policy = Get-EffectivePolicy -Categories X64, Preview, Beta
+                $update = New-TestUpdate -Classification $security -Products $product `
+                    -Title 'Cumulative Update for Windows for x64-based Systems (KB1234567)'
+
+                $finding = Get-UpdatePolicyEligibility -Update $update -Selection $selected -Policy $policy
+
+                $finding.Status | Should -Be 'Indeterminate'
+                $finding.Evidence.Category.Evidence.NameHints.HostArchitectures | Should -Be 'X64'
+                $finding.Reasons | Should -Contain 'Release type is unverified; update names do not establish production or a complete release classification.'
+            }
+        }
     }
 
     It 'retains code 51 and one integer for a simulated partial permission failure' {
@@ -1423,5 +1484,211 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         $result.ExitCode | Should -Not -Be 0
         $result.Output | Should -Match 'ParameterArgumentTransformationError'
         $result.LogFiles.Count | Should -Be 0
+    }
+}
+
+Describe 'Category eligibility' {
+    BeforeDiscovery {
+        $releaseCases = foreach ($release in @(
+            @{ Name = 'Production'; Types = @('Production'); Outcomes = @('Eligible', 'Eligible', 'Eligible', 'Eligible') },
+            @{ Name = 'Preview'; Types = @('Preview'); Outcomes = @('Ineligible', 'Eligible', 'Ineligible', 'Eligible') },
+            @{ Name = 'Beta'; Types = @('Beta'); Outcomes = @('Ineligible', 'Ineligible', 'Eligible', 'Eligible') },
+            @{ Name = 'Preview and Beta'; Types = @('Preview', 'Beta'); Outcomes = @('Ineligible', 'Ineligible', 'Ineligible', 'Eligible') }
+        )) {
+            $permissions = @(
+                @{ Name = 'neither'; Categories = @('X64') },
+                @{ Name = 'Preview'; Categories = @('X64', 'Preview') },
+                @{ Name = 'Beta'; Categories = @('X64', 'Beta') },
+                @{ Name = 'both'; Categories = @('X64', 'Preview', 'Beta') }
+            )
+            for ($index = 0; $index -lt $permissions.Count; $index++) {
+                @{
+                    Release = $release.Name
+                    Types = $release.Types
+                    Permission = $permissions[$index].Name
+                    Categories = $permissions[$index].Categories
+                    Expected = $release.Outcomes[$index]
+                }
+            }
+        }
+    }
+
+    It 'evaluates <Release> with permissions <Permission>' -TestCases $releaseCases {
+        param($Types, $Categories, $Expected)
+
+        $policy = Get-EffectivePolicy -Categories $Categories
+        $finding = Get-CategoryEligibility -Policy $policy -VerifiedMetadata @{
+            ReleaseTypes = $Types
+            HostArchitectures = @('X64')
+        }
+
+        $finding.Status | Should -Be $Expected
+        $finding.Evidence.MatchingArchitectures | Should -Be 'X64'
+    }
+
+    It 'allows production on each selected host architecture: <Architecture>' -TestCases @(
+        @{ Architecture = 'X64' },
+        @{ Architecture = 'X86' },
+        @{ Architecture = 'ARM64' },
+        @{ Architecture = 'IA64' }
+    ) {
+        param($Architecture)
+
+        $policy = Get-EffectivePolicy -Categories $Architecture
+        $finding = Get-CategoryEligibility -Policy $policy -VerifiedMetadata @{
+            ReleaseTypes = 'Production'
+            HostArchitectures = $Architecture
+        }
+
+        $finding.Status | Should -Be 'Eligible'
+    }
+
+    It 'evaluates denied release type before architecture and never bypasses architecture' {
+        $metadata = @{ ReleaseTypes = 'Beta'; HostArchitectures = 'ARM64' }
+        $withoutBeta = Get-CategoryEligibility -Policy (Get-EffectivePolicy -Categories X64) -VerifiedMetadata $metadata
+        $withBeta = Get-CategoryEligibility -Policy (Get-EffectivePolicy -Categories X64, Beta) -VerifiedMetadata $metadata
+
+        $withoutBeta.Status | Should -Be 'Ineligible'
+        $withoutBeta.Reasons[0] | Should -Match 'Beta permission is not allowed'
+        $withoutBeta.Reasons[1] | Should -Be 'No verified supported host architecture is allowed.'
+        $withBeta.Status | Should -Be 'Ineligible'
+        $withBeta.Reasons | Should -Be 'No verified supported host architecture is allowed.'
+    }
+
+    It 'intersects a verified multi-host package with normalized and deduplicated permissions' {
+        $policy = Get-EffectivePolicy -Categories ' x64 ', 'X64', 'arm64', ' aRm64 ', ' bEtA ', 'BETA'
+        $finding = Get-CategoryEligibility -Policy $policy -VerifiedMetadata @{
+            ReleaseTypes = 'Beta'
+            HostArchitectures = @('X86', 'arm64', 'x64')
+        }
+
+        $finding.Status | Should -Be 'Eligible'
+        ($finding.Evidence.MatchingArchitectures -join ',') | Should -Be 'X64,ARM64'
+    }
+
+    It 'allows a verified neutral package but still checks its release type' {
+        $policy = Get-EffectivePolicy -Categories IA64
+        $production = Get-CategoryEligibility -Policy $policy -VerifiedMetadata @{
+            ReleaseTypes = 'Production'
+            HostArchitectures = 'Neutral'
+        }
+        $preview = Get-CategoryEligibility -Policy $policy -VerifiedMetadata @{
+            ReleaseTypes = 'Preview'
+            HostArchitectures = 'Neutral'
+        }
+
+        $production.Status | Should -Be 'Eligible'
+        $production.Reasons | Should -Contain 'Verified architecture-neutral package.'
+        $preview.Status | Should -Be 'Ineligible'
+    }
+
+    It 'uses host applicability rather than the x86 binary architecture for <Title>' -TestCases @(
+        @{ Title = 'Application security update (x86)' },
+        @{ Title = 'Microsoft Visual C++ Redistributable (x86)' }
+    ) {
+        param($Title)
+
+        $policy = Get-EffectivePolicy -Categories X64
+        $verified = Get-CategoryEligibility -Policy $policy -Title $Title -VerifiedMetadata @{
+            ReleaseTypes = 'Production'
+            HostArchitectures = @('X86', 'X64')
+            PackageArchitectures = @('X86')
+        }
+        $unknownHost = Get-CategoryEligibility -Policy $policy -Title $Title -VerifiedMetadata @{
+            ReleaseTypes = 'Production'
+            PackageArchitectures = @('X86')
+        }
+
+        $verified.Status | Should -Be 'Eligible'
+        $verified.Evidence.PackageArchitectures | Should -Be 'X86'
+        $verified.Evidence.MatchingArchitectures | Should -Be 'X64'
+        $unknownHost.Status | Should -Be 'Indeterminate'
+    }
+
+    It 'preserves <Case> evidence instead of treating it as production or neutral' -TestCases @(
+        @{ Case = 'missing release'; Metadata = @{ HostArchitectures = 'X64' }; Reason = '*Release type is unverified*' },
+        @{ Case = 'unknown release'; Metadata = @{ ReleaseTypes = @('Production', 'Insider'); HostArchitectures = 'X64' }; Reason = '*unknown or conflicting release*' },
+        @{ Case = 'null release entry'; Metadata = @{ ReleaseTypes = @('Production', $null); HostArchitectures = 'X64' }; Reason = '*unknown or conflicting release*' },
+        @{ Case = 'contradictory release'; Metadata = @{ ReleaseTypes = @('Production', 'Beta'); HostArchitectures = 'X64' }; Reason = '*unknown or conflicting release*' },
+        @{ Case = 'missing host'; Metadata = @{ ReleaseTypes = 'Production' }; Reason = '*Host applicability is unresolved*' },
+        @{ Case = 'unknown host'; Metadata = @{ ReleaseTypes = 'Production'; HostArchitectures = @('X64', 'MIPS') }; Reason = '*unknown or conflicting architectures*' },
+        @{ Case = 'contradictory host'; Metadata = @{ ReleaseTypes = 'Production'; HostArchitectures = @('Neutral', 'X64') }; Reason = '*unknown or conflicting architectures*' }
+    ) {
+        param($Metadata, $Reason)
+
+        $finding = Get-CategoryEligibility -Policy (Get-EffectivePolicy -Categories X64, Beta, Preview) `
+            -VerifiedMetadata $Metadata
+
+        $finding.Status | Should -Be 'Indeterminate'
+        ($finding.Reasons -join ' ') | Should -BeLike $Reason
+    }
+
+    It 'records both flagged release hints and a release mismatch without assuming the hints are complete' {
+        $finding = Get-CategoryEligibility -Policy (Get-EffectivePolicy -Categories X64, Beta) `
+            -Title 'Cumulative Update Preview for Windows for x64-based Systems (KB1234567)' `
+            -LegacyName 'Update (Beta)'
+
+        $finding.Status | Should -Be 'Indeterminate'
+        ($finding.Evidence.NameHints.ReleaseTypes -join ',') | Should -Be 'Preview,Beta'
+        $finding.Reasons | Should -Contain 'Release evidence indicates Preview, but Preview permission is not allowed.'
+        $finding.Reasons | Should -Not -Contain 'Release evidence indicates Beta, but Beta permission is not allowed.'
+    }
+
+    It 'accepts an explicit host qualifier with a verified release type but does not exclude based on a different title host alone' {
+        $policy = Get-EffectivePolicy -Categories X64
+        $matched = Get-CategoryEligibility -Policy $policy -VerifiedMetadata @{ ReleaseTypes = 'Production' } `
+            -LegacyName '2026-01 Cumulative Update for Windows 11 Version 23H2 for x64-based Systems (KB1234567)'
+        $unproven = Get-CategoryEligibility -Policy $policy -VerifiedMetadata @{ ReleaseTypes = 'Production' } `
+            -Title 'Security Update for Windows for x86-based Systems (KB1234567)'
+
+        $matched.Status | Should -Be 'Eligible'
+        $matched.Evidence.MatchingArchitectures | Should -Be 'X64'
+        $unproven.Status | Should -Be 'Indeterminate'
+        $unproven.Evidence.NameHints.HostArchitectures | Should -Be 'X86'
+    }
+
+    It 'does not conflate substrings, feature names or unrelated numbers with host or release evidence' -TestCases @(
+        @{ Name = 'Fix for Preview Pane on Betaware 64 (KB640086)' },
+        @{ Name = 'Update for Windows for X64Tools-based Systems Utility (KB1234567)' },
+        @{ Name = 'Cumulative Update Previews for Windows for xx64-based Systems (KB1234567)' },
+        @{ Name = 'Security Update for Windows not for x64-based Systems (KB1234567)' }
+    ) {
+        param($Name)
+
+        $finding = Get-CategoryEligibility -Policy (Get-EffectivePolicy -Categories X64) -Title $Name `
+            -VerifiedMetadata @{ ReleaseTypes = 'Production' }
+
+        $finding.Status | Should -Be 'Indeterminate'
+        $finding.Evidence.NameHints.ReleaseTypes.Count | Should -Be 0
+        $finding.Evidence.NameHints.HostArchitectures.Count | Should -Be 0
+        $finding.Evidence.MatchingArchitectures.Count | Should -Be 0
+    }
+
+    It 'preserves a host disagreement between title and legacy name unless verified as multi-host' {
+        $policy = Get-EffectivePolicy -Categories X64
+        $names = @{
+            Title = 'Security Update for Windows for x64-based Systems (KB1234567)'
+            LegacyName = 'Security Update for Windows for arm64-based Systems (KB1234567)'
+        }
+        $unverified = Get-CategoryEligibility -Policy $policy @names -VerifiedMetadata @{ ReleaseTypes = 'Production' }
+        $verified = Get-CategoryEligibility -Policy $policy @names -VerifiedMetadata @{
+            ReleaseTypes = 'Production'
+            HostArchitectures = @('ARM64', 'X64')
+        }
+
+        $unverified.Status | Should -Be 'Indeterminate'
+        $verified.Status | Should -Be 'Eligible'
+    }
+
+    It 'keeps a release denial alongside conflicting host and release evidence' {
+        $finding = Get-CategoryEligibility -Policy (Get-EffectivePolicy -Categories X64) `
+            -Title 'Cumulative Update Preview for Windows for x64-based Systems (KB1234567)' `
+            -VerifiedMetadata @{ ReleaseTypes = 'Production'; HostArchitectures = 'X86' }
+
+        $finding.Status | Should -Be 'Indeterminate'
+        $finding.Reasons | Should -Contain 'A release-type name hint conflicts with the verified release types.'
+        $finding.Reasons | Should -Contain 'Release evidence indicates Preview, but Preview permission is not allowed.'
+        $finding.Reasons | Should -Contain 'A host architecture name hint conflicts with the verified host applicability.'
+        $finding.Reasons | Should -Contain 'No verified supported host architecture is allowed.'
     }
 }
