@@ -1153,6 +1153,17 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
 
     Describe 'Subscription and category policy findings' {
         BeforeAll {
+            if (-not ('Microsoft.UpdateServices.Administration.PublicationState' -as [type])) {
+                Add-Type -TypeDefinition @'
+namespace Microsoft.UpdateServices.Administration {
+    public enum PublicationState {
+        Expired,
+        Published
+    }
+}
+'@
+            }
+
             if (-not ('Microsoft.UpdateServices.Administration.WsusObjectNotFoundException' -as [type])) {
                 Add-Type -TypeDefinition @'
 namespace Microsoft.UpdateServices.Administration {
@@ -1187,12 +1198,22 @@ namespace Microsoft.UpdateServices.Administration {
                     $Infrastructure = $false,
                     [string]$Title = 'Ordinary update',
                     [string]$LegacyName = '',
-                    $Children = @()
+                    $Children = @(),
+                    $PublicationState = 'Published',
+                    $Superseded = $false,
+                    $Declined = $false
                 )
+                if ($PublicationState -is [string]) {
+                    $publicationStateType = 'Microsoft.UpdateServices.Administration.PublicationState' -as [type]
+                    $PublicationState = [System.Enum]::Parse($publicationStateType, $PublicationState)
+                }
                 $update = [pscustomobject]@{
                     Classification = $Classification
                     Products = $Products
                     IsWsusInfrastructureUpdate = $Infrastructure
+                    PublicationState = $PublicationState
+                    IsSuperseded = $Superseded
+                    IsDeclined = $Declined
                     Title = $Title
                     LegacyName = $LegacyName
                     Children = $Children
@@ -1310,7 +1331,6 @@ namespace Microsoft.UpdateServices.Administration {
             $finding = Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy
             $finding.Status | Should -Be 'Review'
             ($finding.Reasons -join ' ') | Should -Match 'infrastructure'
-            ($finding.Reasons -join ' ') | Should -Match 'Classification is not selected'
         }
 
         It 'preserves a missing WSUS object and propagates transport failures' {
@@ -1334,6 +1354,65 @@ namespace Microsoft.UpdateServices.Administration {
             ($finding.Reasons -join ' ') | Should -Match 'Classification is not selected'
             $update.Failure = [UnauthorizedAccessException]::new('Fixture access denied')
             { Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy } | Should -Throw '*Fixture access denied*'
+        }
+
+        It 'protects lifecycle states from subscription and category exclusions: <Case>' -TestCases @(
+            @{ Case = 'expired'; PublicationState = 'Expired'; Superseded = $false; Declined = $false; Infrastructure = $false; Reason = 'expired' },
+            @{ Case = 'superseded'; PublicationState = 'Published'; Superseded = $true; Declined = $false; Infrastructure = $false; Reason = 'superseded' },
+            @{ Case = 'already declined'; PublicationState = 'Published'; Superseded = $false; Declined = $true; Infrastructure = $false; Reason = 'already declined' },
+            @{ Case = 'WSUS infrastructure'; PublicationState = 'Published'; Superseded = $false; Declined = $false; Infrastructure = $true; Reason = 'infrastructure' }
+        ) {
+            param($Case, $PublicationState, $Superseded, $Declined, $Infrastructure, $Reason)
+            $update = New-TestUpdate -Classification $otherClassification -Products $otherProduct `
+                -Title 'Security Update for Windows 11 for x86-based Systems (KB1234567)' `
+                -PublicationState $PublicationState -Superseded $Superseded `
+                -Declined $Declined -Infrastructure $Infrastructure
+
+            $subscriptionFinding = Get-SubscriptionPolicyFinding -Update $update -Selection $selection
+            $subscriptionFinding.Status | Should -Be 'Excluded'
+            (Get-CategoryPolicyFinding -Update $update -Policy $policy).Status | Should -Be 'Excluded'
+
+            $finding = Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy
+            $finding.Status | Should -Be 'Review'
+            ($finding.Reasons -join ' ') | Should -Match $Reason
+        }
+
+        It 'allows active published updates to continue through ordinary policy evaluation' {
+            $active = New-TestUpdate -Classification $security -Products $product
+            (Get-UpdatePolicyFinding -Update $active -Selection $selection -Policy $policy).Status |
+                Should -Be 'NoExclusion'
+
+            $excluded = New-TestUpdate -Classification $otherClassification -Products $otherProduct `
+                -Title 'Security Update for Windows 11 for x86-based Systems (KB1234567)'
+            (Get-UpdatePolicyFinding -Update $excluded -Selection $selection -Policy $policy).Status |
+                Should -Be 'Excluded'
+        }
+
+        It 'preserves missing or inconsistent lifecycle metadata: <Case>' -TestCases @(
+            @{ Case = 'missing publication state'; Property = 'PublicationState'; Remove = $true; Value = $null },
+            @{ Case = 'null publication state'; Property = 'PublicationState'; Remove = $false; Value = $null },
+            @{ Case = 'wrong publication state type'; Property = 'PublicationState'; Remove = $false; Value = 'Published' },
+            @{ Case = 'unknown publication state'; Property = 'PublicationState'; Remove = $false; Value = 42 },
+            @{ Case = 'missing decline flag'; Property = 'IsDeclined'; Remove = $true; Value = $null },
+            @{ Case = 'invalid supersedence flag'; Property = 'IsSuperseded'; Remove = $false; Value = 'False' },
+            @{ Case = 'missing infrastructure flag'; Property = 'IsWsusInfrastructureUpdate'; Remove = $true; Value = $null }
+        ) {
+            param($Case, $Property, $Remove, $Value)
+            $update = New-TestUpdate -Classification $security -Products $product
+            if ($Remove) {
+                $update.PSObject.Properties.Remove($Property)
+            }
+            elseif ($Property -eq 'PublicationState' -and $Value -eq 42) {
+                $publicationStateType = 'Microsoft.UpdateServices.Administration.PublicationState' -as [type]
+                $update.$Property = [System.Enum]::ToObject($publicationStateType, $Value)
+            }
+            else {
+                $update.$Property = $Value
+            }
+
+            $finding = Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy
+            $finding.Status | Should -Be 'Review'
+            ($finding.Reasons -join ' ') | Should -Match 'lifecycle|publication state'
         }
 
         It 'checks independent Preview and Beta permissions: <Title> with <Categories>' -TestCases @(

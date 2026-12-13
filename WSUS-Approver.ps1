@@ -6,13 +6,19 @@
     This intermediate version is not production ready. It can synchronize WSUS,
     but policy declination, approval, and restoration are not implemented. It
     reads the current subscription after synchronization handling. The internal
+    lifecycle check preserves expired, superseded, already-declined and WSUS
+    infrastructure updates before ordinary policy evaluation. Only a published
+    update with known, valid lifecycle metadata continues to subscription and
+    category checks. Supersedence alone does not justify automatic declination;
+    native WSUS maintenance handles cleanup, which this script does not run.
+    Previously declined updates are not restored. The internal
     subscription evaluator requires a selected classification and at least one
     selected product (directly or through its family or company). Unresolved
     metadata and WSUS infrastructure updates are preserved for review. The
     internal category evaluator detects explicit release and OS host exclusions
     and preserves material ambiguity. A finding of no detected exclusion does
     not establish client applicability or authorize a write. This command does
-    not run either evaluator against the catalogue or simulate update policy.
+    not evaluate catalogue updates or simulate update policy.
     It returns exit code 50 rather
     than reporting incomplete policy work as success.
     It never deletes update metadata or content.
@@ -531,16 +537,6 @@ function Get-SubscriptionPolicyFinding {
         }
     }
 
-    $isInfrastructure = $Update.IsWsusInfrastructureUpdate
-    if ($isInfrastructure -isnot [bool]) {
-        $reasons += 'WSUS infrastructure status is unknown; preserve for review.'
-        $uncertain = $true
-    }
-    elseif ($isInfrastructure) {
-        $reasons += 'WSUS infrastructure update; preserve for review.'
-        $uncertain = $true
-    }
-
     if ($uncertain) {
         return New-PolicyFinding -Status Review -Reasons $reasons
     }
@@ -639,11 +635,83 @@ function Get-CategoryPolicyFinding {
     return New-PolicyFinding -Status NoExclusion -Reasons 'No category exclusion was detected.'
 }
 
+function Get-LifecyclePolicyFinding {
+    param ($Update)
+
+    # A finding blocks ordinary policy evaluation; $null lets an active update continue.
+    $metadata = @{}
+    $requiredProperties = @(
+        'PublicationState',
+        'IsSuperseded',
+        'IsDeclined',
+        'IsWsusInfrastructureUpdate'
+    )
+    foreach ($propertyName in $requiredProperties) {
+        $property = $Update.PSObject.Properties[$propertyName]
+        if ($null -eq $property) {
+            return New-PolicyFinding -Status Review -Reasons (
+                'Lifecycle metadata {0} is missing; preserve for review.' -f $propertyName
+            )
+        }
+        $metadata[$propertyName] = $property.Value
+    }
+
+    $publicationState = $metadata.PublicationState
+    if ($null -eq $publicationState) {
+        return New-PolicyFinding -Status Review -Reasons (
+            'Publication state is missing or invalid; preserve for review.'
+        )
+    }
+
+    $publicationStateType = $publicationState.GetType()
+    # Require the API enum itself so strings or look-alike values are not treated as published.
+    if (-not $publicationStateType.IsEnum -or
+        $publicationStateType.FullName -ne 'Microsoft.UpdateServices.Administration.PublicationState' -or
+        $publicationState.ToString() -notin @('Published', 'Expired')) {
+        return New-PolicyFinding -Status Review -Reasons (
+            'Publication state is missing or invalid; preserve for review.'
+        )
+    }
+
+    foreach ($propertyName in @('IsSuperseded', 'IsDeclined', 'IsWsusInfrastructureUpdate')) {
+        if ($metadata[$propertyName] -isnot [bool]) {
+            return New-PolicyFinding -Status Review -Reasons (
+                'Lifecycle metadata {0} is invalid; preserve for review.' -f $propertyName
+            )
+        }
+    }
+
+    $reasons = @()
+    if ($publicationState -eq 'Expired') {
+        $reasons += 'Update is expired; preserve for native WSUS lifecycle handling.'
+    }
+    if ($metadata.IsSuperseded) {
+        $reasons += 'Update is superseded; supersedence alone does not justify automated declination.'
+    }
+    if ($metadata.IsDeclined) {
+        $reasons += 'Update is already declined; no restoration is attempted.'
+    }
+    if ($metadata.IsWsusInfrastructureUpdate) {
+        $reasons += 'WSUS infrastructure update; protect from ordinary policy filtering.'
+    }
+
+    if ($reasons.Count -gt 0) {
+        return New-PolicyFinding -Status Review -Reasons $reasons
+    }
+
+    return $null
+}
+
 function Get-UpdatePolicyFinding {
     param ($Update, [hashtable]$Selection, [hashtable]$Policy)
 
     $subscription = $null
     try {
+        $lifecycle = Get-LifecyclePolicyFinding -Update $Update
+        if ($null -ne $lifecycle) {
+            return $lifecycle
+        }
+
         $subscription = Get-SubscriptionPolicyFinding -Update $Update -Selection $Selection
         $category = Get-CategoryPolicyFinding -Update $Update -Policy $Policy
 

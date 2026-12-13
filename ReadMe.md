@@ -7,11 +7,12 @@ this intermediate version to production.** It validates the new policy
 configuration, can synchronize WSUS, and uses native PowerShell
 `ShouldProcess` authorization for that synchronization. It reads the current subscription but
 does not enumerate or change updates, and update-policy simulation is not
-implemented. Internal subscription and category evaluators are available for
-future policy processing and are tested with isolated fixtures.
+implemented. The shared internal policy evaluator applies lifecycle protection
+before subscription and category filtering, and is tested with isolated
+fixtures. The command does not run it against the catalogue.
 Policy-based declination is intended to be the default in the final workflow;
-it is currently blocked because language, lifecycle and final
-action-selection safeguards are incomplete. A run that reaches this gate returns
+it is currently blocked because language filtering and final action selection
+are incomplete. A run that reaches this gate returns
 **exit code 50**, not success. Automatic approval and upgrade approval are
 also unavailable; requesting them fails before synchronization.
 
@@ -194,13 +195,50 @@ and [update category methods](https://learn.microsoft.com/en-us/previous-version
 Downstream servers obtain selections from upstream; how effective selections
 appear in a downstream subscription has not been validated in a live system.
 
-Missing classification or product identities, missing required ancestry, and
-unknown or true [`IsWsusInfrastructureUpdate`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms751991(v=vs.85))
+Missing classification or product identities and missing required ancestry
 are preserved for review. A documented
 [`WsusObjectNotFoundException`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms753048(v=vs.85))
 during an update read produces a review finding with the original message.
 Permission, transport and other failures propagate rather than being treated
 as an empty catalogue.
+
+## Lifecycle protection
+
+The shared policy evaluator checks lifecycle metadata before subscription or
+category filtering. It reads the documented WSUS
+[`IUpdate.PublicationState`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms751997(v=vs.85)),
+[`PublicationState` values](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752754(v=vs.85)),
+[`IUpdate.IsSuperseded`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms751990(v=vs.85)),
+[`IUpdate.IsDeclined`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms751988(v=vs.85))
+and
+[`IUpdate.IsWsusInfrastructureUpdate`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms751991(v=vs.85))
+properties. Expired, superseded, already-declined and infrastructure updates
+are preserved with a `Review` finding. Missing or invalid lifecycle metadata
+also requires review. Only an update with `PublicationState` `Published` and
+known, valid false values for the other lifecycle flags continues to ordinary
+policy evaluation. A policy mismatch cannot override these protections.
+
+Supersedence alone is not grounds for automatic declination. Microsoft
+recommends not assuming a superseded update should be declined; a superseding
+update may not cover earlier operating systems or the same client need. WSUS
+does not automatically decline superseded updates merely because a newer
+update is approved. WSUS can be configured to automatically decline expired
+updates when a new revision causes them to expire through **Options >
+Automatic Approvals > Advanced**. The native
+[Server Cleanup Wizard](https://learn.microsoft.com/en-us/windows-server/administration/windows-server-update-services/manage/the-server-cleanup-wizard)
+can also decline expired updates and eligible superseded updates. Superseded
+updates are eligible for cleanup only when they are not mandatory, have been
+on the server for at least 30 days, are not reported as needed by any client,
+have not been explicitly deployed to a computer group for 90 days or more, and
+a superseding update is approved for installation to a group. Autoapproved
+updates may remain approved; an administrator may need to change them to
+**Not Approved** before the cleanup wizard can decline them. See Microsoft's
+[WSUS update operations](https://learn.microsoft.com/en-us/windows-server/administration/windows-server-update-services/manage/updates-operations)
+for the native supersedence guidance.
+
+WSUS-UpdateManager does not run expiration handling, cleanup or other WSUS
+maintenance. Previously declined update restoration is not implemented and is
+deferred beyond 2.0 (#9).
 
 ## Category filtering and shared findings
 
@@ -239,14 +277,15 @@ Subscription, category and combined evaluators use the same small finding:
 | --- | --- |
 | `Excluded` | A policy exclusion was detected, with no material uncertainty detected. |
 | `NoExclusion` | No exclusion was detected. For subscription matching, both classification and product were confirmed selected. This is not a claim of client applicability or permission to write. |
-| `Review` | Material uncertainty or infrastructure protection requires preservation or review. |
+| `Review` | Lifecycle protection, infrastructure protection or material uncertainty requires preservation or review. |
 
 Findings carry readable reasons. `Review` takes precedence over `Excluded`,
 while retaining reasons from completed checks. No finding by itself authorizes
-approval or declination. Future action selection must first apply lifecycle
-protections and must preserve administrative approvals, reported client need
-and material uncertainty. Language filtering, lifecycle protections and
-operational action selection remain work for #8, #7 and #10 respectively.
+approval or declination. The shared evaluator applies lifecycle protection
+before the subscription and category checks. Future action selection must
+preserve administrative approvals, reported client need and material
+uncertainty. Language filtering remains work for #8; final operational action
+selection remains work for #10.
 The current command does not evaluate catalogue updates, simulate policy, or
 select any update action; it still stops at the exit-code-50 gate.
 
@@ -291,10 +330,11 @@ read-only operations, not writes made solely to test permissions.
 
 Native ShouldProcess authorization is implemented for synchronization; update
 mutations and policy simulation remain unavailable. Internal subscription
-matching and category filtering are simplified under #20. Remaining work
-includes lifecycle protection in #7, language filtering in #8, and safe
-approval/upgrade eligibility in #10. Automatic restoration is deferred
-beyond 2.0 (#9); WSUS handles supersedence retirement and maintenance.
+matching and category filtering are simplified under #20, and the shared
+evaluator applies lifecycle protection from #7. Remaining work includes
+language filtering in #8 and safe approval/upgrade eligibility in #10.
+Automatic restoration is deferred beyond 2.0 (#9); WSUS handles supersedence
+retirement and maintenance.
 The temporary blanket update-mutation regression guard remains until
 legitimate update mutation paths are introduced; the permanent-deletion
 prohibition remains in place.
