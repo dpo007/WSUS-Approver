@@ -4,9 +4,11 @@
 
 WSUS-Approver is being redesigned as WSUS-UpdateManager 2.0. **Do not deploy
 this intermediate version to production.** It validates the new policy
-configuration and can synchronize WSUS, but does not yet evaluate or change
-updates. Policy-based declination is intended to be the default in the final
-workflow; it is currently blocked because subscription, category, language and
+configuration, can synchronize WSUS, and uses native PowerShell
+`ShouldProcess` authorization for that synchronization. It does not yet
+evaluate or change updates, and update-policy simulation is not implemented.
+Policy-based declination is intended to be the default in the final workflow;
+it is currently blocked because subscription, category, language and
 lifecycle safeguards are incomplete. A run that reaches this gate returns
 **exit code 50**, not success. Automatic approval, upgrade approval and
 reevaluation are also unavailable; requesting them fails before synchronization.
@@ -32,6 +34,8 @@ mandatory-parameter prompt.
 | `-AllowedCategories` | none | Required architecture permissions, with optional release-type permissions. |
 | `-AllowedLanguages` | `en-us`, `en-gb` | Intended language permissions; filtering is not yet implemented. An explicitly empty array means all languages. |
 | `-NoSync` | false | Do not start a new synchronization; wait for an existing one. |
+| `-WhatIf` | false | Use native PowerShell `ShouldProcess` to report and skip WSUS writes. Existing synchronizations are still awaited. |
+| `-Confirm` | false | Request native PowerShell confirmation before WSUS writes. |
 | `-AutoApprove` | false | Request automatic approval; currently rejected as unavailable. |
 | `-IncludeUpgrades` | false | Request upgrade approval; requires `-AutoApprove`, which is currently unavailable. |
 | `-ReevaluateDeclined` | false | Request reevaluation of previously declined updates; currently rejected as unavailable. |
@@ -51,21 +55,30 @@ Locale validation and language filtering are deferred to issue #8.
 
 Configuration errors that reach the script body return code 20 before WSUS
 connection, synchronization or update writes. For example, an invocation with
-no arguments fails without prompting. Unrecognized or legacy arguments,
-including `-DryRun`, `-WhatIf` and `-Confirm`, are rejected with code 20 before
-WSUS calls; they are never silently ignored. PowerShell's own parameter-binding
-errors, such as a non-numeric port, occur before the script body; they are not
-logged or assigned a standardized exit code. The normalized configuration and
-intended policy choices are logged.
+no arguments fails without prompting. Native PowerShell common parameters
+`-WhatIf` and `-Confirm` are supported. Unknown and obsolete parameter names,
+including `-DryRun`, are rejected by PowerShell's native parameter binder
+before the script body; these errors are not logged and do not receive the
+script's standardized exit codes. Invalid typed values such as a non-numeric
+port fail the same way. Parameter abbreviations follow PowerShell's native
+binding rules, including ambiguity errors when an abbreviation matches more
+than one parameter. The normalized configuration and intended policy choices
+are logged when the script body is reached.
 
 ### Examples
 
 ```powershell
-# Starts a real synchronization if none is running, then exits 50 at the policy gate.
+# Starts synchronization if idle, then exits 50 at the policy gate.
 .\WSUS-Approver.ps1 -AllowedCategories X64
 
 # Starts no new synchronization; still waits if another sync is in progress.
-.\WSUS-Approver.ps1 -AllowedCategories X64, IA64 -NoSync
+.\WSUS-Approver.ps1 -AllowedCategories X64, ARM64 -NoSync
+
+# Reports but does not start synchronization. Existing syncs are not stopped.
+.\WSUS-Approver.ps1 -AllowedCategories X64 -WhatIf
+
+# Requests native confirmation before starting synchronization.
+.\WSUS-Approver.ps1 -AllowedCategories X64 -Confirm
 
 # Explicitly selects unrestricted languages; policy processing is still unavailable.
 .\WSUS-Approver.ps1 -AllowedCategories X64, Beta -AllowedLanguages @() -NoSync
@@ -83,10 +96,14 @@ intended policy choices are logged.
   implemented in issue #9. The new switch currently fails explicitly.
 - `-DeclineOnly` is removed: policy declination is intended to be the default
   and `-AutoApprove` is opt-in. Neither update operation is enabled yet.
-- `-DryRun` is removed. Native `-WhatIf` and `-Confirm` are **not implemented**
-  until issue #4. There is currently no simulation mode. Synchronization is a
-  real WSUS write, so use `-NoSync` to avoid starting it; the script still
-  waits for an existing synchronization. Update mutations are entirely gated.
+- `-DryRun` is obsolete and rejected by native parameter binding. Use
+  `-WhatIf` to prevent WSUS writes, or `-NoSync` to skip only a new
+  synchronization. `-NoSync` is not a simulation: it still waits for an
+  existing synchronization and then reaches the policy-processing gate.
+- `-WhatIf` and `-Confirm` use PowerShell's native `ShouldProcess` behavior.
+  WhatIf reports a proposed synchronization and skips its start. Confirmation
+  is requested explicitly by `-Confirm` or by a standard PowerShell
+  `ConfirmPreference` that applies to the medium-impact operation.
 - `-IncludeUpgrades` now requires `-AutoApprove`; neither can currently run.
 
 The script filename and repository branding remain unchanged during this work.
@@ -94,11 +111,44 @@ The script filename and repository branding remain unchanged during this work.
 ## Synchronization
 
 By default, the script starts synchronization only when WSUS reports it is
-idle. It rechecks immediately before starting to reduce races with other
-administrators or scheduled jobs; WSUS ultimately decides whether the start
-call can succeed. If a sync is already running or stopping, the script waits
-without starting another, including with `-NoSync`. If `-NoSync` is specified
-and WSUS is idle, no sync is started and no previous result is required.
+idle. Native `ShouldProcess` authorizes the start. If confirmation takes time,
+the script rechecks its two-hour deadline and WSUS status before the write; if
+another synchronization started meanwhile, it does not start a second one.
+WSUS ultimately decides whether the start call can succeed. If a sync is
+already running or stopping, the script waits without starting another,
+including with `-NoSync` or `-WhatIf`. If `-NoSync` is specified and WSUS is
+idle, no sync is started, no authorization prompt is shown, and no previous
+result is required.
+
+`-WhatIf` prevents this run from starting synchronization and prevents any
+future WSUS update mutations. It still initializes and writes the local
+diagnostic log and runs the existing 30-day log-retention mechanism. An already
+running synchronization is neither started nor stopped; it is awaited, as in
+ordinary execution. A future policy simulation would use the catalogue
+available on WSUS, not hypothetical updates from a synchronization this run
+did not start. No policy decisions are currently simulated, and the run reaches
+the existing exit-code-50 processing gate.
+
+`-Confirm` requests native confirmation. `ConfirmImpact` is `Medium`, below
+PowerShell's default `ConfirmPreference` of `High`, so ordinary scheduled
+execution does not unexpectedly prompt. An explicitly supplied `-Confirm` or
+a lower standard `ConfirmPreference` can prompt. If an administrator declines,
+the start is logged as skipped, not attempted or successful, and the script
+does not wait for a synchronization it did not start. Native `Yes`, `Yes to
+All`, `No` and `No to All` behavior is retained; the script adds no custom
+confirmation menu. WhatIf and confirmation messages do not enter the function's
+integer success stream.
+
+The reusable authorization rule for issues #5 through #10 is to make each
+operation-owning helper an advanced function with
+`[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]`,
+then call `$PSCmdlet.ShouldProcess(<meaningful target>, <meaningful action>)`
+in that helper immediately before its existing WSUS write. Perform the write
+only when it returns true. Log proposed, skipped, authorized, attempted,
+completed and failed outcomes accurately; do not add a separate confirmation
+preference, suppress native prompts, or prompt twice. Apply this to
+synchronization, declination, approval, license acceptance and restoration.
+Do not add permanent update deletion.
 
 The wait is bounded to **two hours**, polling at most every **10 seconds**.
 Two hours allows for a lengthy metadata sync without waiting indefinitely;
@@ -159,11 +209,13 @@ read-only operations, not writes made solely to test permissions.
 
 ## Remaining work
 
-Native ShouldProcess is tracked in #4, subscription matching in #5, safe
-category filtering in #6, superseded and expired handling in #7, language
-filtering in #8, restoration in #9, and safe approval/upgrade eligibility in
-#10. None of those update operations is implemented by this intermediate
-workflow.
+Native ShouldProcess authorization is implemented for synchronization; update
+mutations and policy simulation remain unavailable. Subscription matching is
+tracked in #5, safe category filtering in #6, superseded and expired handling
+in #7, language filtering in #8, restoration in #9, and safe approval/upgrade
+eligibility in #10. The temporary blanket update-mutation regression guard
+and permanent-deletion prohibition remain in place until legitimate update
+mutation paths are introduced.
 
 ## Development and tests
 
