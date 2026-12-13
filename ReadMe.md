@@ -12,8 +12,8 @@ future policy processing and are tested with isolated fixtures.
 Policy-based declination is intended to be the default in the final workflow;
 it is currently blocked because language, lifecycle and final
 action-selection safeguards are incomplete. A run that reaches this gate returns
-**exit code 50**, not success. Automatic approval, upgrade approval and
-reevaluation are also unavailable; requesting them fails before synchronization.
+**exit code 50**, not success. Automatic approval and upgrade approval are
+also unavailable; requesting them fails before synchronization.
 
 The script manages update policy, not WSUS maintenance. It does not permanently
 delete update metadata, remove content, perform database maintenance or run
@@ -40,7 +40,6 @@ mandatory-parameter prompt.
 | `-Confirm` | false | Request native PowerShell confirmation before WSUS writes. |
 | `-AutoApprove` | false | Request automatic approval; currently rejected as unavailable. |
 | `-IncludeUpgrades` | false | Request upgrade approval; requires `-AutoApprove`, which is currently unavailable. |
-| `-ReevaluateDeclined` | false | Request reevaluation of previously declined updates; currently rejected as unavailable. |
 
 `AllowedCategories` must include at least one of `X64`, `X86`, `ARM64` or
 `IA64`. `Preview` and `Beta` are optional independent release-type permissions:
@@ -98,8 +97,9 @@ are logged when the script body is reached.
   architecture and any permitted release types.
 - Replace `-RestrictToLanguages` with `-AllowedLanguages`; use an empty array
   for unrestricted languages.
-- Replace `-Reset` with `-ReevaluateDeclined` only when restoration is
-  implemented in issue #9. The new switch currently fails explicitly.
+- `-Reset` is removed. Automatic restoration is deferred beyond 2.0; where
+  metadata is retained, use supported WSUS administration to reinstate a
+  previously declined update to Not Approved manually.
 - `-DeclineOnly` is removed: policy declination is intended to be the default
   and `-AutoApprove` is opt-in. Neither update operation is enabled yet.
 - `-DryRun` is obsolete and rejected by native parameter binding. Use
@@ -153,7 +153,7 @@ in that helper immediately before its existing WSUS write. Perform the write
 only when it returns true. Log proposed, skipped, authorized, attempted,
 completed and failed outcomes accurately; do not add a separate confirmation
 preference, suppress native prompts, or prompt twice. Apply this to
-synchronization, declination, approval, license acceptance and restoration.
+synchronization, declination, approval and license acceptance.
 Do not add permanent update deletion.
 
 The wait is bounded to **two hours**, polling at most every **10 seconds**.
@@ -178,147 +178,76 @@ changes occur after any synchronization outcome in this intermediate version.
 
 ## Subscription matching
 
-After preflight and successful synchronization handling (including a skipped
-start), the script obtains a fresh subscription and reads its selected
-categories and classifications once. An empty collection means nothing is
-selected; a missing or malformed collection is a processing failure (code 50),
-and a verifiable permission failure returns code 31. These reads do not change
-the subscription or inspect the update catalogue.
+After synchronization handling, the script reads a fresh subscription's
+selected categories and classifications once. Empty collections mean nothing
+is selected; a missing or malformed collection is a processing failure
+(code 50), and a verifiable permission failure returns code 31. These reads
+do not enumerate the update catalogue.
 
-The internal evaluator requires **both** a selected classification and at
-least one associated product selected directly or through its product family
-or company. It compares WSUS GUIDs, not localized display titles. Shared
-updates may match through any associated product. Updates still in the
-catalogue after their products or classifications were removed do not qualify
-solely because they were synchronized in the past.
+The internal evaluator requires **both** a selected classification and an
+associated product selected directly or through its family or company. It
+compares WSUS GUIDs, not localized display names, and follows only the
+ancestry needed to resolve the selection. A shared update matches if any
+associated product is selected. Past catalogue membership is not a match.
+This follows the documented [subscription hierarchy](https://learn.microsoft.com/en-us/previous-versions/ms820580(v=msdn.10))
+and [update category methods](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752700(v=vs.85)).
+Downstream servers obtain selections from upstream; how effective selections
+appear in a downstream subscription has not been validated in a live system.
 
-Missing category or classification identities, unresolved ancestry and
-contradictory metadata require review. The documented
-[`IsWsusInfrastructureUpdate`](https://learn.microsoft.com/en-us/previous-versions/ms823034(v=msdn.10))
-flag identifies updates covered by a
-[separate WSUS infrastructure rule](https://learn.microsoft.com/en-us/previous-versions/ms822159(v=msdn.10));
-such updates and updates with unknown infrastructure status are preserved for
-review, not automatically considered eligible or ineligible.
-
-The shared finding contains `Status` (`Eligible`, `Ineligible`, or
-`Indeterminate`), `Reasons`, and `Evidence` such as the classification GUID,
-product ancestry and matched category GUIDs. `Indeterminate` takes precedence
-over a known mismatch but retains that mismatch in the reasons. No finding
-grants permission to approve or decline; existing approvals and client
-applicability are not evaluated. The implementation follows the documented
-[subscription hierarchy](https://learn.microsoft.com/en-us/previous-versions/ms820580(v=msdn.10))
-and [update identity methods](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752700(v=vs.85)).
-Live integration, including how effective upstream selections are reflected
-in downstream subscription snapshots, has not been validated.
-
-For future catalogue processing, a documented
+Missing classification or product identities, missing required ancestry, and
+unknown or true [`IsWsusInfrastructureUpdate`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms751991(v=vs.85))
+are preserved for review. A documented
 [`WsusObjectNotFoundException`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms753048(v=vs.85))
-as the underlying cause of an individual metadata read stops reads for that
-update and returns an `Indeterminate` finding with the failed read and original
-message in `Evidence.MissingObject`. A stale update revision can cause this;
-a missing ancestor does not prove the update itself is gone. Null or
-incomplete metadata is also indeterminate but does not report an exception.
-Callers should log the per-update finding with the update identity and may
-continue to the next item. Other exceptions, including permission, transport,
-and object-not-found wrappers with a different underlying cause, propagate
-unchanged. Callers must surface those as failures, not keep processing under
-an assumption that the catalogue is empty or individual objects are missing.
+during an update read produces a review finding with the original message.
+Permission, transport and other failures propagate rather than being treated
+as an empty catalogue.
 
-## Category eligibility
+## Category filtering and shared findings
 
-The internal evaluator checks release type before host architecture. For
-example, `X64` permits otherwise eligible production updates for X64 hosts,
-but does not permit previews or betas. `X64, Beta` also permits otherwise
-eligible X64 beta updates, but not previews or updates restricted to other
-hosts. Both `Preview` and `Beta` are required when both labels apply.
+Preview and Beta are independent permissions. Recognized labels such as
+`Update Preview for`, `(Preview)`, `Beta Channel`, and `(Beta)` are checked in
+the current title and legacy name. If both types are indicated, both
+permissions are required. Token boundaries prevent names such as `Betaware`
+or a `Preview Pane` from being interpreted as release labels.
 
-The architecture check uses the architectures of the hosts a package
-supports, not the architecture of its binaries. It accepts a verified
-architecture-neutral package and a verified multi-architecture package that
-supports at least one allowed host. An X86 application, component or
-[redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
-can apply to an X64 host; an X86 binary by itself neither confirms nor rules
-out X64 applicability. Windows supports many X86 applications on X64 via
+For architecture, only an explicit host label in a recognized English Windows
+OS servicing title, such as `Cumulative Update for Windows 11 for
+arm64-based Systems (KB1234567)`, can establish an exclusion. The evaluator
+recognizes X64, X86, ARM64 and IA64. It does not interpret application,
+redistributable, Edge edition or .NET binary labels as OS-host restrictions:
+an X86 application can run on X64 through
 [WOW64](https://learn.microsoft.com/en-us/windows/win32/winprog64/running-32-bit-applications).
+Neutral-looking and ordinary unlabeled titles do not create an exclusion.
+They are not thereby proven neutral, production, applicable or safe.
 
-The documented WSUS
+Conflicting title and legacy OS labels, mixed or unsupported host labels,
+recognized host labels in otherwise unrecognized Windows titles, legacy-only
+excluded hosts, and a missing current title require review. Before returning a
+combined subscription or category exclusion, the evaluator reads
+[`GetRelatedUpdates(UpdatesBundledByThisUpdate)`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms747148(v=vs.85)).
+It preserves bundles and unavailable child collections for review instead of
+assuming every child has the parent's restriction. This is a conservative
+veto, not a reconstruction of bundle applicability. Unrecognized or localized
+title formats may not be detected; the supported
 [`IUpdate`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752700(v=vs.85))
-and [`IInstallableItem`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/aa354298(v=vs.85))
-interfaces don't provide universal release-type or supported-host fields.
-The internal reader uses the original `UpdateSource`, classification GUID
-already read for subscription matching, `KnowledgebaseArticles`, `Title`,
-`LegacyName`, and [`IUpdate.Id`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752950(v=vs.85)).
-It uses those facts to make bounded inferences for Microsoft's own update
-entries. It does not query the web or WSUS database during evaluation.
+interface does not expose universal release-type or supported-host fields.
 
-| Microsoft Update catalogue form | Conservative inference |
+Subscription, category and combined evaluators use the same small finding:
+
+| Status | Meaning |
 | --- | --- |
-| Recognized Windows client, Windows Server or OS-specific .NET Framework security servicing title, Security Updates GUID, and matching KB article | Production; a recognized current title can establish a matching host. |
-| Recognized Windows or .NET Framework `Cumulative Update Preview` title, Updates or Update Rollups GUID, and matching KB article | Preview; still requires an allowed host. |
-| Recognized Microsoft Edge Beta Channel title and Updates GUID | Beta; the edition is not a host architecture. |
-| Recognized Office or Visual C++ redistributable security title, Security Updates GUID, and matching KB article | Production; Office `32-Bit Edition` and redistributable binary labels do not establish host support. |
-| Missing, conflicting, unsupported or localized evidence with no corroboration | Indeterminate; missing markers or `n/a` do not imply production, neutrality, or support for multiple hosts. |
+| `Excluded` | A policy exclusion was detected, with no material uncertainty detected. |
+| `NoExclusion` | No exclusion was detected. For subscription matching, both classification and product were confirmed selected. This is not a claim of client applicability or permission to write. |
+| `Review` | Material uncertainty or infrastructure protection requires preservation or review. |
 
-See Microsoft's [classification GUIDs](https://learn.microsoft.com/en-us/powershell/module/updateservices/get-wsusclassification)
-and [Windows release cycle](https://learn.microsoft.com/en-us/windows/deployment/update/release-cycle),
-and representative catalogue entries for [Windows KB5051987](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5051987),
-[Server security KB5051979](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5051979),
-[Server preview KB5061906](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5061906),
-[.NET Framework preview KB5074828](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5074828),
-[Edge Beta](https://www.catalog.update.microsoft.com/Search.aspx?q=155.0.4283.24),
-[Office KB5002887](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5002887),
-and [Visual C++ KB2538242](https://www.catalog.update.microsoft.com/Search.aspx?q=KB2538242).
-An unlabeled cumulative title in the generic `Updates` classification, such
-as [Server KB5136487](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5136487),
-does not by itself establish a production release.
-Inferring a host requires a recognized current Microsoft Update title and
-matching KB metadata, even when the release type is independently verified.
-`LegacyName` can corroborate or contradict a hint, but cannot establish host
-applicability alone. A nonmatching title alone cannot establish exclusion.
-`Ineligible` may result when a single explicit `-based Systems` host in a
-recognized Windows OS servicing title is outside the configured architectures.
-This requires a concrete revision, Microsoft Update origin, matching KB and
-release classification, no conflicting evidence, and an empty result from
-the supported [`GetRelatedUpdates(UpdatesBundledByThisUpdate)`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms747148(v=vs.85))
-read. Bundled children or unavailable bundle evidence leave this inference
-unresolved. This exclusion rule does not apply to .NET Framework or application
-binary labels. An architecture inference is not a client applicability check,
-and `Ineligible` never independently authorizes declination.
-
-Microsoft's [enterprise update naming guidance](https://techcommunity.microsoft.com/blog/windows-itpro-blog/simplified-windows-update-titles/4465287)
-shows a WSUS title with an OS build after the KB, as in
-[KB5143578](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5143578).
-The parser permits one optional numeric `(build.revision)` there, only in
-the recognized OS host form. Architecture still comes from the explicit host
-qualifier, never from the build. The shorter client-facing title without
-a host qualifier remains unresolved. [`IUpdate.Title`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752003(v=vs.85))
-is localized; no live WSUS revisions were sampled.
-
-Optional independently verified facts must identify the exact update by
-`UpdateId` (non-empty GUID) and `RevisionNumber` (positive integer). Missing,
-different or stale identities produce `Indeterminate`; the supplied facts
-are not used. A caller may supply a complete `ReleaseTypes` set (`Production`
-alone, or `Preview` and/or `Beta`) and/or complete `HostArchitectures`
-(`X64`, `X86`, `ARM64`, `IA64`, or `Neutral` alone). `PackageArchitectures`
-is diagnostic only. The finding distinguishes `Verified`, `CatalogueInference`,
-and `Unresolved` sources. Disagreement with catalogue evidence is preserved
-for review, not silently overridden. Matching the revision does not assert
-that it is current or that any client needs it.
-
-This covers common servicing entries, not the entire catalogue. The supported
-API cannot reliably extract general release-channel or package applicability
-facts for ambiguous entries, including many application, neutral-looking and
-mixed packages. Wider coverage would require reviewed revision-keyed
-publisher or offline catalogue evidence, or a separately qualified source of
-supported applicability rules. Neither is required or enabled here.
-
-The shared combined evaluator returns `Eligible` only if both subscription
-and category checks pass. It retains reasons and evidence from both checks,
-with `Indeterminate` taking precedence over a known mismatch. Findings
-describe the implemented policy stages only. The script still stops at code
-50 without evaluating catalogue updates, simulating policy, or selecting an
-approval or declination action. Language, lifecycle and final action
-safeguards remain unavailable.
+Findings carry readable reasons. `Review` takes precedence over `Excluded`,
+while retaining reasons from completed checks. No finding by itself authorizes
+approval or declination. Future action selection must first apply lifecycle
+protections and must preserve administrative approvals, reported client need
+and material uncertainty. Language filtering, lifecycle protections and
+operational action selection remain work for #8, #7 and #10 respectively.
+The current command does not evaluate catalogue updates, simulate policy, or
+select any update action; it still stops at the exit-code-50 gate.
 
 ## Runtime requirements and diagnostics
 
@@ -361,12 +290,13 @@ read-only operations, not writes made solely to test permissions.
 
 Native ShouldProcess authorization is implemented for synchronization; update
 mutations and policy simulation remain unavailable. Internal subscription
-matching and category filtering are implemented in #5 and #6. Remaining work
-includes superseded and expired handling
-in #7, language filtering in #8, restoration in #9, and safe approval/upgrade
-eligibility in #10. The temporary blanket update-mutation regression guard
-and permanent-deletion prohibition remain in place until legitimate update
-mutation paths are introduced.
+matching and category filtering are simplified under #20. Remaining work
+includes lifecycle protection in #7, language filtering in #8, and safe
+approval/upgrade eligibility in #10. Automatic restoration is deferred
+beyond 2.0 (#9); WSUS handles supersedence retirement and maintenance.
+The temporary blanket update-mutation regression guard remains until
+legitimate update mutation paths are introduced; the permanent-deletion
+prohibition remains in place.
 
 ## Development and tests
 
