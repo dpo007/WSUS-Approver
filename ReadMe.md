@@ -207,6 +207,19 @@ and [update identity methods](https://learn.microsoft.com/en-us/previous-version
 Live integration, including how effective upstream selections are reflected
 in downstream subscription snapshots, has not been validated.
 
+For future catalogue processing, a documented
+[`WsusObjectNotFoundException`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms753048(v=vs.85))
+as the underlying cause of an individual metadata read stops reads for that
+update and returns an `Indeterminate` finding with the failed read and original
+message in `Evidence.MissingObject`. A stale update revision can cause this;
+a missing ancestor does not prove the update itself is gone. Null or
+incomplete metadata is also indeterminate but does not report an exception.
+Callers should log the per-update finding with the update identity and may
+continue to the next item. Other exceptions, including permission, transport,
+and object-not-found wrappers with a different underlying cause, propagate
+unchanged. Callers must surface those as failures, not keep processing under
+an assumption that the catalogue is empty or individual objects are missing.
+
 ## Runtime requirements and diagnostics
 
 Use **64-bit Windows PowerShell 5.1 Desktop** on Windows with the WSUS

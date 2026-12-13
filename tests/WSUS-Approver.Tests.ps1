@@ -1153,6 +1153,18 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
 
     Describe 'Subscription eligibility' {
         BeforeAll {
+            if (-not ('Microsoft.UpdateServices.Administration.WsusObjectNotFoundException' -as [type])) {
+                # Exercise the documented exception type without requiring the WSUS assembly.
+                Add-Type -TypeDefinition @'
+namespace Microsoft.UpdateServices.Administration {
+    public class WsusObjectNotFoundException : System.Exception {
+        public WsusObjectNotFoundException(string message) : base(message) { }
+        public WsusObjectNotFoundException(string message, System.Exception cause) : base(message, cause) { }
+    }
+}
+'@
+            }
+
             function New-TestCategory {
                 param([guid]$Id, [string]$Type = 'Product', [string]$Title = 'Shared title', $Parent)
 
@@ -1172,8 +1184,8 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
                 return Get-WsusSubscriptionSelection -Wsus $server
             }
 
-            function Get-TestSubscriptionFinding {
-                param($Selection, $Classification, [object[]]$Products = @(), $Infrastructure = $false)
+            function New-TestUpdate {
+                param($Classification, [object[]]$Products = @(), $Infrastructure = $false)
 
                 $update = [pscustomobject]@{
                     Categories = $Products
@@ -1182,8 +1194,36 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
                 }
                 $update | Add-Member ScriptMethod GetUpdateCategories { return ,$this.Categories }
                 $update | Add-Member ScriptMethod GetUpdateClassification { return $this.Classification }
+                return $update
+            }
+
+            function Get-TestSubscriptionFinding {
+                param($Selection, $Classification, [object[]]$Products = @(), $Infrastructure = $false)
+
+                $update = New-TestUpdate -Classification $Classification -Products $Products -Infrastructure $Infrastructure
                 $metadata = Get-WsusUpdateSubscriptionMetadata -Update $update -Selection $Selection
                 return Get-SubscriptionEligibility -Selection $Selection -Metadata $metadata
+            }
+
+            function New-TestFailingUpdate {
+                param([string]$Read, [System.Exception]$Failure)
+
+                $category = New-TestCategory -Id $product.Id -Parent $family
+                $update = New-TestUpdate -Classification $security -Products $category
+                if ($Read -eq 'classification') {
+                    $update | Add-Member NoteProperty ReadError $Failure
+                    $update | Add-Member ScriptMethod GetUpdateClassification { throw $this.ReadError } -Force
+                }
+                elseif ($Read -eq 'product associations') {
+                    $update | Add-Member NoteProperty ReadError $Failure
+                    $update | Add-Member ScriptMethod GetUpdateCategories { throw $this.ReadError } -Force
+                }
+                else {
+                    $category | Add-Member NoteProperty ReadError $Failure
+                    $category | Add-Member ScriptMethod GetParentUpdateCategory { throw $this.ReadError } -Force
+                }
+
+                return $update
             }
 
             $company = New-TestCategory -Id '50000000-0000-0000-0000-000000000001' -Type Company
@@ -1293,6 +1333,56 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $finding.Status | Should -Be 'Indeterminate'
             $finding.Reasons | Should -Contain 'Classification identity is missing or unresolved.'
             $finding.Reasons | Should -Contain 'A product association has missing or contradictory category identity or ancestry.'
+            $finding.Evidence.MissingObject | Should -BeNullOrEmpty
+        }
+
+        It 'preserves a confirmed missing object while reading <Read>' -TestCases @(
+            @{ Read = 'classification' },
+            @{ Read = 'product associations' },
+            @{ Read = 'product category ancestry' }
+        ) {
+            param($Read)
+
+            $failure = [Microsoft.UpdateServices.Administration.WsusObjectNotFoundException]::new('Fixture object no longer exists')
+            $selection = New-TestSelection -Categories $family -Classifications $security
+            $update = New-TestFailingUpdate -Read $Read -Failure $failure
+            $metadata = Get-WsusUpdateSubscriptionMetadata -Update $update -Selection $selection
+            $finding = Get-SubscriptionEligibility -Selection $selection -Metadata $metadata
+
+            $finding.Status | Should -Be 'Indeterminate'
+            $finding.Reasons | Should -Contain ('A WSUS object was not found while reading {0}; preserve for review.' -f $Read)
+            $finding.Evidence.MissingObject.Read | Should -Be $Read
+            $finding.Evidence.MissingObject.Message | Should -Be $failure.Message
+        }
+
+        It 'propagates systemic or unrelated failures while reading <Read>' -TestCases @(
+            @{ Read = 'classification'; Kind = 'permission' },
+            @{ Read = 'product associations'; Kind = 'transport' },
+            @{ Read = 'product category ancestry'; Kind = 'unrelated' },
+            @{ Read = 'product category ancestry'; Kind = 'wrapped transport' }
+        ) {
+            param($Read, $Kind)
+
+            $failure = switch ($Kind) {
+                'permission' { [UnauthorizedAccessException]::new('Fixture access denied') }
+                'transport' { [System.Net.WebException]::new('Fixture connection failed') }
+                'unrelated' { [InvalidOperationException]::new('Object not found is only message text') }
+                'wrapped transport' {
+                    [Microsoft.UpdateServices.Administration.WsusObjectNotFoundException]::new(
+                        'Fixture misleading outer exception', [System.Net.WebException]::new('Fixture connection failed')
+                    )
+                }
+            }
+            $selection = New-TestSelection -Categories $family -Classifications $security
+            $update = New-TestFailingUpdate -Read $Read -Failure $failure
+            $caught = try {
+                Get-WsusUpdateSubscriptionMetadata -Update $update -Selection $selection
+            }
+            catch {
+                $_
+            }
+
+            [object]::ReferenceEquals($caught.Exception.GetBaseException(), $failure.GetBaseException()) | Should -BeTrue
         }
 
         It 'does not silently discard an invalid entry in a subscription selection' {
