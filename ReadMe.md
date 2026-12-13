@@ -1,47 +1,147 @@
 # WSUS Automatic Approval/Declination
 
-## Overview
+## Status: intermediate implementation, not production ready
 
-This PowerShell script automates the approval and declination of updates in a **WSUS (Windows Server Update Services)** server. It builds upon the original script **`wsus-approval.ps1`**, acquired from [this GitHub repository](https://github.com/hkbakke/wsus-helpers), and introduces several key improvements.
+WSUS-Approver is being redesigned as WSUS-UpdateManager 2.0. **Do not deploy
+this intermediate version to production.** It validates the new policy
+configuration and can synchronize WSUS, but does not yet evaluate or change
+updates. Policy-based declination is intended to be the default in the final
+workflow; it is currently blocked because subscription, category, language and
+lifecycle safeguards are incomplete. A run that reaches this gate returns
+**exit code 50**, not success. Automatic approval, upgrade approval and
+reevaluation are also unavailable; requesting them fails before synchronization.
 
-## Policy management and maintenance
+The script manages update policy, not WSUS maintenance. It does not permanently
+delete update metadata, remove content, perform database maintenance or run
+cleanup tools. Declining an update does not guarantee immediate cleanup. Use
+native WSUS cleanup or a complementary maintenance tool separately.
 
-WSUS-Approver manages update policy by approving and declining updates. It does not permanently delete update metadata, remove update content, perform database maintenance, or run WSUS cleanup tools. Declining an update changes its policy state; it does not guarantee immediate cleanup from WSUS.
+The original script was `wsus-approval.ps1` from
+[hkbakke/wsus-helpers](https://github.com/hkbakke/wsus-helpers).
 
-Use native WSUS cleanup or a complementary maintenance tool separately when server maintenance is needed. The `-DeclineOnly` option skips approvals; it does not enable or perform deletion.
+## Parameters
+
+All switches default to false. None of the parameters triggers an interactive
+mandatory-parameter prompt.
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `-WsusServer` | `localhost` | WSUS server name. |
+| `-Port` | `8530` | WSUS port, from 1 through 65535. |
+| `-UseSSL` | false | Connect using SSL. |
+| `-AllowedCategories` | none | Required architecture permissions, with optional release-type permissions. |
+| `-AllowedLanguages` | `en-us`, `en-gb` | Intended language permissions; filtering is not yet implemented. An explicitly empty array means all languages. |
+| `-NoSync` | false | Do not start a new synchronization; wait for an existing one. |
+| `-AutoApprove` | false | Request automatic approval; currently rejected as unavailable. |
+| `-IncludeUpgrades` | false | Request upgrade approval; requires `-AutoApprove`, which is currently unavailable. |
+| `-ReevaluateDeclined` | false | Request reevaluation of previously declined updates; currently rejected as unavailable. |
+
+`AllowedCategories` must include at least one of `X64`, `X86`, `ARM64` or
+`IA64`. `Preview` and `Beta` are optional independent release-type permissions:
+neither authorizes an architecture, and when both release types apply both
+permissions will be required. Production releases need no release-type
+permission. These are **intended semantics**, not implemented filtering.
+
+Categories are case-insensitive, trimmed and deduplicated. Empty or
+whitespace-only entries and unsupported names are rejected, as are lists
+containing only `Preview` and/or `Beta`. Languages are trimmed, normalized to
+lowercase and deduplicated; empty or whitespace-only *entries* are rejected.
+An explicitly empty **array**, `-AllowedLanguages @()`, means all languages.
+Locale validation and language filtering are deferred to issue #8.
+
+Configuration errors that reach the script body return code 20 before WSUS
+connection, synchronization or update writes. For example, an invocation with
+no arguments fails without prompting. Unrecognized or legacy arguments,
+including `-DryRun`, `-WhatIf` and `-Confirm`, are rejected with code 20 before
+WSUS calls; they are never silently ignored. PowerShell's own parameter-binding
+errors, such as a non-numeric port, occur before the script body; they are not
+logged or assigned a standardized exit code. The normalized configuration and
+intended policy choices are logged.
+
+### Examples
+
+```powershell
+# Starts a real synchronization if none is running, then exits 50 at the policy gate.
+.\WSUS-Approver.ps1 -AllowedCategories X64
+
+# Starts no new synchronization; still waits if another sync is in progress.
+.\WSUS-Approver.ps1 -AllowedCategories X64, IA64 -NoSync
+
+# Explicitly selects unrestricted languages; policy processing is still unavailable.
+.\WSUS-Approver.ps1 -AllowedCategories X64, Beta -AllowedLanguages @() -NoSync
+```
+
+### Breaking changes and migration
+
+- Replace the old `-DeclineX64`, `-DeclineX86`, `-DeclineARM64`,
+  `-DeclineIA64`, `-DeclinePreview` and `-DeclineBeta` booleans with the
+  positive `-AllowedCategories` list. Explicitly list each allowed
+  architecture and any permitted release types.
+- Replace `-RestrictToLanguages` with `-AllowedLanguages`; use an empty array
+  for unrestricted languages.
+- Replace `-Reset` with `-ReevaluateDeclined` only when restoration is
+  implemented in issue #9. The new switch currently fails explicitly.
+- `-DeclineOnly` is removed: policy declination is intended to be the default
+  and `-AutoApprove` is opt-in. Neither update operation is enabled yet.
+- `-DryRun` is removed. Native `-WhatIf` and `-Confirm` are **not implemented**
+  until issue #4. There is currently no simulation mode. Synchronization is a
+  real WSUS write, so use `-NoSync` to avoid starting it; the script still
+  waits for an existing synchronization. Update mutations are entirely gated.
+- `-IncludeUpgrades` now requires `-AutoApprove`; neither can currently run.
+
+The script filename and repository branding remain unchanged during this work.
+
+## Synchronization
+
+By default, the script starts synchronization only when WSUS reports it is
+idle. It rechecks immediately before starting to reduce races with other
+administrators or scheduled jobs; WSUS ultimately decides whether the start
+call can succeed. If a sync is already running or stopping, the script waits
+without starting another, including with `-NoSync`. If `-NoSync` is specified
+and WSUS is idle, no sync is started and no previous result is required.
+
+The wait is bounded to **two hours**, polling at most every **10 seconds**.
+Two hours allows for a lengthy metadata sync without waiting indefinitely;
+10 seconds limits API load while providing useful progress responsiveness.
+The deadline bounds polling, not the execution time of an individual WSUS API
+call, which cannot be interrupted. A status or history call that returns after
+the deadline cannot lead to a new synchronization or establish success. A start
+call that returns late may already have started synchronization. A timeout
+returns 41 and does not stop the server's synchronization.
+
+Idle status alone does not establish success. The script compares the
+`ISynchronizationInfo` history identity and result with the prior history and
+accepts only a verifiable new `Succeeded` result. Failed, canceled, unknown or
+unrecognized results return 40 and include WSUS error details where available.
+If a fresh result cannot be established, the script does not rely on a stale
+success: it waits until the deadline and returns 41, or returns 40 for an
+ambiguous failed/canceled history record observed after an existing sync. This
+conservative identity check may reject a sync when WSUS does not expose a
+distinguishable record. API exceptions are retained in diagnostics. No update
+changes occur after any synchronization outcome in this intermediate version.
 
 ## Runtime requirements and diagnostics
 
-Run WSUS-Approver on Windows with **64-bit Windows PowerShell 5.1 Desktop** and the
-WSUS Administration Console's `UpdateServices` PowerShell module. PowerShell 7,
-other PowerShell editions or versions, non-Windows systems, and 32-bit processes
-are rejected before any WSUS-specific type or API is used. The script does not
-relaunch itself; start it explicitly with 64-bit `powershell.exe`.
+Use **64-bit Windows PowerShell 5.1 Desktop** on Windows with the WSUS
+Administration Console's `UpdateServices` PowerShell module. PowerShell 7,
+other editions or versions, non-Windows systems and 32-bit processes are
+rejected; the script never relaunches itself. Configuration is validated
+before runtime checks, so a missing required architecture is reported even on
+an unsupported host.
 
-The script attempts to create a uniquely named log in its root `logs` directory
-before checking runtime prerequisites. It records the detected OS,
-PowerShell edition and version, process architecture, failure details,
-remediation guidance, and final exit code. Failures are also written to the
-PowerShell error stream. If the log cannot be created or written, diagnostics
-fall back to standard error; ensure the account running the script can write to
-the `logs` directory.
-
-After successful log initialization, the script attempts to remove its own
-per-execution logs with a last-write time older than 30 days. Other filenames
-and directories are left untouched. Cleanup failures are reported but do not
-stop the run or replace its exit code. Legacy rotating logs are not removed.
-
-WSUS connection and permission checks use the `UpdateServices` module and
-read-only server operations. The script does not perform a write to test
-permissions. For access failures, use an account with the required WSUS
-administration rights. For module failures, install or repair the WSUS
-Administration Console on the computer running the script.
+The script initializes a uniquely named log under `logs` before validation,
+records the environment, configuration, failures, remediation and exit code,
+and reports failures on the PowerShell error stream. If logging cannot be
+initialized or written, diagnostics fall back to standard error. Per-execution
+logs older than 30 days are removed on a best-effort basis; unrelated files and
+legacy rotating logs are left untouched. Connection and permission checks use
+read-only operations, not writes made solely to test permissions.
 
 ### Exit codes
 
 | Code | Meaning | Status |
-| ---- | ------- | ------ |
-| 0 | Completed successfully | Implemented |
+| --- | --- | --- |
+| 0 | Completed successfully | Reserved for a future completed policy workflow |
 | 1 | Unexpected failure | Implemented |
 | 10 | Unsupported operating system | Implemented |
 | 11 | Unsupported PowerShell edition | Implemented |
@@ -49,115 +149,28 @@ Administration Console on the computer running the script.
 | 13 | Unsupported process architecture | Implemented |
 | 14 | `UpdateServices` module unavailable | Implemented |
 | 15 | `UpdateServices` module failed to import | Implemented |
-| 20 | Invalid WSUS parameter configuration | Implemented |
+| 20 | Invalid configuration | Implemented |
 | 30 | WSUS connection failure | Implemented |
-| 31 | WSUS permission failure | Implemented |
+| 31 | Verifiable WSUS permission failure | Implemented |
 | 40 | Synchronization failure | Implemented |
-| 41 | Synchronization timeout | Reserved for a future issue; timeout handling is not implemented |
-| 50 | Update processing failure before a mutation was attempted | Implemented |
-| 51 | Update processing failure after a mutation was attempted | Implemented |
+| 41 | Synchronization timeout | Implemented |
+| 50 | Processing failure or unavailable policy operation | Implemented |
+| 51 | Partial update-processing failure after a mutation attempt | Retained for future processing; update writes are currently gated |
 
-PowerShell parameter-binding errors (for example, a non-numeric `-Port` value)
-occur before the script body runs. PowerShell reports those errors directly;
-they cannot be recorded by the script's startup logger or assigned one of its
-standardized exit codes. Code 20 applies to invalid values that reach the
-script's own configuration validation.
+## Remaining work
 
-### **Original Script Source:**
+Native ShouldProcess is tracked in #4, subscription matching in #5, safe
+category filtering in #6, superseded and expired handling in #7, language
+filtering in #8, restoration in #9, and safe approval/upgrade eligibility in
+#10. None of those update operations is implemented by this intermediate
+workflow.
 
-- **File Name:** `wsus-approval.ps1`
-- **Repository:** [hkbakke/wsus-helpers](https://github.com/hkbakke/wsus-helpers)
-- **Purpose:** Automate WSUS update approvals and declinations
+## Development and tests
 
-## 🚀 Key Enhancements & New Features
-
-### **1️⃣ Improved Documentation & Code Structure**
-
-✅ Added **structured help comments** (`.SYNOPSIS`, `.DESCRIPTION`, `.PARAMETER`, `.EXAMPLE`, `.NOTES`)
-
-✅ Enhanced code readability with **better modularization**
-
-### **2️⃣ New & Improved Parameters**
-
-| Parameter | Description |
-| ------------ | ---------------- |
-| `-DeclineOnly` | Skips approvals, only declines updates |
-| `-IncludeUpgrades` | Optionally includes "Upgrades" classification in approvals |
-| `-RestrictToLanguages` | Limits updates to specific languages/locales (default: en-us, en-gb). If empty, all language versions of an update will be approved. |
-
-### **3️⃣ Enhanced Logging System**
-
-✅ **Timestamped logging** with **colored console output** for better readability
-
-✅ A unique log per run with **30-day best-effort retention**
-
-✅ More structured logging for **debugging and traceability**
-
-### **4️⃣ Smarter Update Filtering & Approval Process**
-
-✅ **New function:** `TestUpdateTitleLanguageMatch` - identifies language-specific updates.
-
-✅ **Replaced inefficient `if-else` conditions** with a **PowerShell `switch` statement** for better performance
-
-✅ **Declines superseded/expired updates only after approving new ones**
-
-✅ **Handles license agreement acceptance more explicitly** before approving updates
-
-### **5️⃣ Optimized Execution & Error Handling**
-
-✅ Sets **default error action to `Stop`** to ensure failures are caught
-
-✅ Keeps update approval and declination separate from WSUS maintenance
-
-✅ **More modular functions** for better maintenance
-
-## 🛠️ Available Parameters
-
-| **Parameter** | **Description** |
-| -------------- | ---------------- |
-| `-WsusServer` | Specifies the WSUS server to connect to (default: `localhost`) |
-| `-Port` | Sets the port to use for WSUS (default: `8530`) |
-| `-UseSSL` | Enables SSL for WSUS connection |
-| `-NoSync` | Prevents synchronization before processing updates |
-| `-Reset` | Includes previously declined updates in processing; does not delete update metadata |
-| `-DryRun` | Skips update changes; synchronization can still start |
-| `-DeclineOnly` | Only declines updates, skipping approvals |
-| `-IncludeUpgrades` | Includes "Upgrades" classification in approvals |
-| `-DeclineIA64` | Declines IA64 updates (default: `true`) |
-| `-DeclineARM64` | Declines ARM64 updates (default: `true`) |
-| `-DeclineX86` | Declines x86 updates (default: `true`) |
-| `-DeclineX64` | Declines x64 updates (default: `false`) |
-| `-DeclinePreview` | Declines preview updates (default: `true`) |
-| `-DeclineBeta` | Declines beta updates (default: `true`) |
-| `-RestrictToLanguages` | Limits updates to specific languages/locales (default: en-us, en-gb). If empty, all language versions of an update will be approved. |
-
-`-DryRun` skips update changes but can still start synchronization. Use
-`-NoSync` as well to prevent a new synchronization.
-
-## 🔧 How to Use
-
-### **Basic Example:**
-
-```powershell
-# Connects to WSUS and runs a dry run without making any changes
-.\WSUS-Approver.ps1 -DeclineOnly -DryRun
-```
-
-### **Advanced Example:**
-
-```powershell
-# Approve updates including upgrades, decline non-English (US) updates, and perform real changes
-.\WSUS-Approver.ps1 -IncludeUpgrades -RestrictToLanguages @("en-us")
-```
-
-## 🧪 Development and Tests
-
-Pester 6.3.0 is a development/testing dependency only; it is not required to run
-WSUS-Approver. Use Windows PowerShell 5.1 as the authoritative testing
-environment. PowerShell 7 may also be used as a secondary compatibility check.
-
-From the repository root, explicitly import Pester, report the PowerShell and
-Pester versions, and execute the tests:
+Pester 6.3.0 is a development/testing dependency only, not a runtime
+dependency. Use Windows PowerShell 5.1 as the authoritative test environment;
+PowerShell 7 is a secondary compatibility check. From the repository root,
+run the following in each host:
 
 ```powershell
 Import-Module Pester -RequiredVersion 6.3.0 -Force
@@ -165,3 +178,5 @@ Write-Output "PowerShell: $($PSVersionTable.PSVersion)"
 Write-Output "Pester: $((Get-Module Pester).Version)"
 Invoke-Pester -Path .\tests\WSUS-Approver.Tests.ps1
 ```
+
+Tests use isolated fake WSUS operations and do not connect to a live server.
