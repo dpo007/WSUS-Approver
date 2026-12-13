@@ -5,6 +5,8 @@
 .DESCRIPTION
     This script connects to a WSUS server and processes updates based on specified parameters.
     It can approve or decline updates, handle license agreements, and log actions to a file.
+    It manages update policy only; declining updates does not guarantee immediate cleanup.
+    Use WSUS maintenance tools separately to manage update metadata and content.
 
 .PARAMETER WsusServer
     The WSUS server to connect to (default: 'localhost').
@@ -19,13 +21,13 @@
     Do not synchronize updates before processing.
 
 .PARAMETER Reset
-    Reset the update list before processing.
+    Include previously declined updates in processing; this does not delete update metadata.
 
 .PARAMETER DryRun
     Perform a dry run without making any changes.
 
 .PARAMETER DeclineOnly
-    Only decline updates, do not approve any.
+    Only decline updates, do not approve any. Declining does not delete update metadata or content.
 
 .PARAMETER IncludeUpgrades
     Include upgrade classifications in the approval process.
@@ -54,6 +56,8 @@
 .NOTES
     The script logs its actions to a log file located in the 'logs' directory under the script's root directory.
     Superseded and expired updates are declined after new updates are approved.
+    This script does not delete update metadata or content, perform database maintenance, or run cleanup tools.
+    Declining an update does not guarantee that WSUS will immediately clean it up.
     Repository: https://github.com/dpo007/WSUS-Approver
 
 
@@ -139,28 +143,6 @@ function Log {
     Add-Content -Path $script:logFile -Value $logEntry -Encoding UTF8
 }
 
-function IsSelected {
-    param (
-        [Parameter(Mandatory = $true)]
-        [Microsoft.UpdateServices.Administration.IUpdate]$Update
-    )
-
-    # Check if the update's classification title is in the list of update classifications
-    if ($Update.UpdateClassificationTitle -in $update_classifications.Title) {
-        return $true
-    }
-
-    # Check if any of the update's product titles are in the list of update categories
-    foreach ($product in $Update.ProductTitles) {
-        if ($product -in $update_categories.Title) {
-            return $true
-        }
-    }
-
-    # Return false if neither the classification nor the product title matches
-    return $false
-}
-
 function TestUpdateTitleLanguageMatch {
     param (
         [string]$Title,
@@ -235,15 +217,6 @@ if (-not $NoSync -and $subscription.GetSynchronizationStatus() -eq 'NotProcessin
 while ($subscription.GetSynchronizationStatus() -ne 'NotProcessing') {
     Log ('{0} Waiting for synchronization to finish...' -f [char]0x2514) -ForegroundColor DarkGray
     Start-Sleep -Seconds 10
-}
-
-# Start by removing deselected updates as there is no need to do further processing on
-Log 'Checking for deselected updates...'
-$wsus.GetUpdates() | ForEach-Object {
-    if (-not (IsSelected $_)) {
-        Log ('Deleting deselected update: {0}' -f $_.Title) -ForegroundColor DarkYellow
-        if (-not $DryRun) { $wsus.DeleteUpdate($_.Id.UpdateId) }
-    }
 }
 
 # Refresh the list of updates
