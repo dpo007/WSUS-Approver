@@ -5,8 +5,9 @@
 .DESCRIPTION
     Synchronizes WSUS by default, then declines clearly excluded active updates
     only when existing approvals, reported client need and incomplete evidence
-    do not veto the action. Automatic approval is opt-in and targets only an
-    explicitly named group. Expired, superseded, declined and infrastructure
+    do not veto the action, except for explicitly authorized retirement of
+    qualifying deselected-product installation approvals. Automatic approval is
+    opt-in and targets only an explicitly named group. Expired, superseded, declined and infrastructure
     updates are preserved. Native WSUS handles client applicability and
     maintenance; this script never deletes updates or restores declined ones.
     Reported client status can be incomplete or stale; no reported need is not
@@ -45,6 +46,17 @@
 
 .PARAMETER NoSync
     Do not start a new synchronization. An existing synchronization is still awaited.
+
+.PARAMETER RetireDeselectedProducts
+    Explicitly permit consideration of declining active published updates
+    with a valid specific revision and definitively deselected products.
+    Product identities and required ancestry must be resolved, and no policy
+    finding may require review. Current approvals must be valid installation
+    decisions; stale, unclear or non-installation decisions are preserved.
+    Bundle, local and downstream client-status safeguards remain unchanged,
+    including unknown or unavailable status. Native ShouldProcess still
+    authorizes each decline. Decline removes approvals across all revisions.
+    This switch does not authorize approval or license acceptance.
 
 .PARAMETER WhatIf
     Report proposed WSUS mutations without performing them. Existing
@@ -88,6 +100,9 @@
     and deduplicated; invalid codes return code 20. An empty AllowedLanguages
     array bypasses language metadata. IncludeUpgrades requires AutoApprove.
     Use WSUS maintenance tools separately; no update deletion or cleanup is performed.
+    Review retirement proposals with NoSync and WhatIf before authorizing any
+    retirement. Do not schedule unattended retirement before that review.
+    Restoring a script or task does not undo WSUS changes.
     Unsupported runtimes are rejected; the script never relaunches itself.
     Invalid or obsolete parameter names are rejected by PowerShell's native
     parameter binder before the script body runs, so those errors are not
@@ -137,6 +152,11 @@
     .\WSUS-Approver.ps1 -AllowedCategories X64 -AutoApprove -ApprovalGroup 'Pilot'
 
     Enables eligible installation approvals for the explicitly selected group.
+
+.EXAMPLE
+    .\WSUS-Approver.ps1 -AllowedCategories X64 -RetireDeselectedProducts -NoSync -WhatIf
+
+    Reviews proposed retirement without starting synchronization or changing WSUS.
 #>
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param (
@@ -148,7 +168,8 @@ param (
     [switch]$NoSync,
     [switch]$AutoApprove,
     [switch]$IncludeUpgrades,
-    [string]$ApprovalGroup
+    [string]$ApprovalGroup,
+    [switch]$RetireDeselectedProducts
 )
 
 # All runtime and WSUS work is gated behind the preflight below. Keep this bootstrap
@@ -515,10 +536,15 @@ function New-PolicyFinding {
     param (
         [ValidateSet('Excluded', 'NoExclusion', 'Review')]
         [string]$Status,
-        [string[]]$Reasons
+        [string[]]$Reasons,
+        [switch]$DeselectedProduct
     )
 
-    return [pscustomobject]@{ Status = $Status; Reasons = @($Reasons) }
+    return [pscustomobject]@{
+        Status = $Status
+        Reasons = @($Reasons)
+        DeselectedProduct = $DeselectedProduct.IsPresent
+    }
 }
 
 function Get-SubscriptionPolicyFinding {
@@ -592,7 +618,7 @@ function Get-SubscriptionPolicyFinding {
         return New-PolicyFinding -Status Review -Reasons $reasons
     }
     if (-not $classificationSelected -or -not $productSelected) {
-        return New-PolicyFinding -Status Excluded -Reasons $reasons
+        return New-PolicyFinding -Status Excluded -Reasons $reasons -DeselectedProduct:(-not $productSelected)
     }
 
     return New-PolicyFinding -Status NoExclusion -Reasons 'Classification and an associated product are selected.'
@@ -883,7 +909,7 @@ function Get-UpdatePolicyFinding {
         $status = 'Excluded'
     }
 
-    return New-PolicyFinding -Status $status -Reasons (
+    return New-PolicyFinding -Status $status -DeselectedProduct:$subscription.DeselectedProduct -Reasons (
         $subscription.Reasons + $category.Reasons + $language.Reasons
     )
 }
@@ -905,14 +931,14 @@ function Get-ApprovalTarget {
 }
 
 function Get-UpdateApprovalSafety {
-    param ($Update)
+    param ($Update, [switch]$PermitInstallationRetirement)
 
     foreach ($name in @('IsApproved', 'HasStaleUpdateApprovals')) {
         $property = $Update.PSObject.Properties[$name]
         if ($null -eq $property -or $property.Value -isnot [bool]) {
             return 'Approval information is incomplete.'
         }
-        if ($property.Value) {
+        if ($property.Value -and -not ($name -eq 'IsApproved' -and $PermitInstallationRetirement)) {
             return 'An existing current or older-revision approval must be preserved.'
         }
     }
@@ -920,6 +946,36 @@ function Get-UpdateApprovalSafety {
     $approvals = $Update.GetUpdateApprovals()
     if ($approvals -isnot [System.Collections.IList]) {
         return 'The approval collection is unavailable.'
+    }
+    if ($PermitInstallationRetirement -and $Update.IsApproved) {
+        if ($approvals.Count -eq 0) {
+            return 'Current approval is reported but its approval decisions are unavailable.'
+        }
+
+        foreach ($approval in $approvals) {
+            if ($null -eq $approval -or $approval.Id -isnot [guid] -or $approval.Id -eq [guid]::Empty -or
+                $approval.ComputerTargetGroupId -isnot [guid] -or $approval.ComputerTargetGroupId -eq [guid]::Empty -or
+                $null -eq $approval.UpdateId -or $approval.UpdateId.UpdateId -isnot [guid] -or
+                $approval.UpdateId.UpdateId -ne $Update.Id.UpdateId -or
+                $approval.UpdateId.RevisionNumber -isnot [int] -or
+                $approval.UpdateId.RevisionNumber -ne $Update.Id.RevisionNumber) {
+                return 'Approval identity or revision is missing, invalid or does not match the current revision.'
+            }
+
+            $action = $approval.Action
+            $state = $approval.State
+            if ($null -eq $action -or -not $action.GetType().IsEnum -or
+                $action.GetType().FullName -ne 'Microsoft.UpdateServices.Administration.UpdateApprovalAction' -or
+                $action.ToString() -ne 'Install') {
+                return 'An approval action is unavailable, invalid or not installation; preserve the administrative decision.'
+            }
+            if ($null -eq $state -or -not $state.GetType().IsEnum -or
+                $state.GetType().FullName -ne 'Microsoft.UpdateServices.Administration.UpdateApprovalState' -or
+                $state.ToString() -notin @('Active', 'Pending')) {
+                return 'Approval state is unavailable or invalid.'
+            }
+        }
+        return $null
     }
     if ($approvals.Count -gt 0) {
         return 'Existing administrative approval decisions must be preserved.'
@@ -959,6 +1015,7 @@ function Invoke-UpdateMutation {
         $Group,
         [ValidateSet('Decline', 'AcceptLicense', 'Approve')]
         [string]$Action,
+        [switch]$RetiringApprovals,
         [hashtable]$Counts
     )
 
@@ -971,7 +1028,14 @@ function Invoke-UpdateMutation {
 
     $target = '{0} [{1}, revision {2}]' -f $Update.Title, $updateId.UpdateId, $updateId.RevisionNumber
     $description = switch ($Action) {
-        'Decline' { 'Decline update' }
+        'Decline' {
+            if ($RetiringApprovals) {
+                'Decline update and remove existing approvals across all revisions'
+            }
+            else {
+                'Decline update'
+            }
+        }
         'AcceptLicense' { 'Accept update license agreement' }
         'Approve' { 'Approve update for installation in group {0}' -f $Group.Name }
     }
@@ -1014,7 +1078,8 @@ function Invoke-UpdateMutation {
 }
 
 function Invoke-WsusUpdateProcessing {
-    param ($Wsus, [hashtable]$Selection, [hashtable]$Policy, $Group, [switch]$Approve, [switch]$Upgrades, [hashtable]$Counts)
+    param ($Wsus, [hashtable]$Selection, [hashtable]$Policy, $Group, [switch]$Approve, [switch]$Upgrades,
+        [switch]$RetireProducts, [hashtable]$Counts)
 
     # These are the original supported classifications, identified by WSUS GUID.
     $permitted = @(
@@ -1056,14 +1121,23 @@ function Invoke-WsusUpdateProcessing {
 
         $attemptsBeforeUpdate = $Counts.Attempted
         try {
-            $approvalReason = Get-UpdateApprovalSafety -Update $update
+            $retirement = $RetireProducts -and $finding.Status -eq 'Excluded' -and $finding.DeselectedProduct
+            if ($retirement -and $update.IsApproved -is [bool] -and $update.IsApproved) {
+                Log ('Retirement consideration {0}: confirmed deselected-product exclusion and existing current approval; RetireDeselectedProducts explicitly permits consideration of installation approval retirement. Policy: {1}' -f
+                    $identity, $reason) -ForegroundColor Yellow
+            }
+            $approvalReason = Get-UpdateApprovalSafety -Update $update -PermitInstallationRetirement:$retirement
             if ($approvalReason) {
                 $Counts.Preserved++
-                Log ('Preserved {0}: {1}' -f $identity, $approvalReason) -ForegroundColor Yellow
+                Log ('Preserved {0}: {1} Policy: {2}' -f $identity, $approvalReason, $reason) -ForegroundColor Yellow
                 continue
             }
 
             if ($finding.Status -eq 'Excluded') {
+                $retiringApprovals = $retirement -and $update.IsApproved
+                if ($retiringApprovals) {
+                    Log ('Confirmed existing installation approvals for retirement consideration: {0}.' -f $identity) -ForegroundColor Yellow
+                }
                 $clientReason = Get-ClientStatusSafety -Update $update
                 if ($clientReason) {
                     $Counts.Preserved++
@@ -1071,7 +1145,7 @@ function Invoke-WsusUpdateProcessing {
                     continue
                 }
                 Log ('Decline candidate {0}: {1}' -f $identity, $reason)
-                $null = Invoke-UpdateMutation -Update $update -Action Decline -Counts $Counts
+                $null = Invoke-UpdateMutation -Update $update -Action Decline -RetiringApprovals:$retiringApprovals -Counts $Counts
                 continue
             }
 
@@ -1155,7 +1229,7 @@ function Invoke-WsusUpdateProcessing {
             if ($Counts.Attempted -eq $attemptsBeforeUpdate -and
                 $cause.GetType().FullName -eq 'Microsoft.UpdateServices.Administration.WsusObjectNotFoundException') {
                 $Counts.Preserved++
-                Log ('Preserved {0}: WSUS object was not found: {1}' -f $identity, $cause.Message) -ForegroundColor Yellow
+                Log ('Preserved {0}: WSUS object was not found: {1} Policy: {2}' -f $identity, $cause.Message, $reason) -ForegroundColor Yellow
                 continue
             }
             throw
@@ -1369,8 +1443,8 @@ function Invoke-WSUSApprover {
         $languageSummary = if ($policy.Languages.Count -eq 0) { 'all languages' } else { $policy.Languages -join ', ' }
         Log ('Effective configuration: server={0}; port={1}; SSL={2}; categories={3}; languages={4}' -f
             $WsusServer, $Port, $UseSSL.IsPresent, ($policy.Categories -join ', '), $languageSummary)
-        Log ('Policy: synchronization={0}; policy declination=enabled; auto-approval={1}; upgrades={2}; approval group={3}' -f
-            (-not $NoSync), $AutoApprove.IsPresent, $IncludeUpgrades.IsPresent, $ApprovalGroup)
+        Log ('Policy: synchronization={0}; policy declination=enabled; auto-approval={1}; upgrades={2}; approval group={3}; retire deselected products={4}' -f
+            (-not $NoSync), $AutoApprove.IsPresent, $IncludeUpgrades.IsPresent, $ApprovalGroup, $RetireDeselectedProducts.IsPresent)
         if ($WhatIfPreference) {
             Log 'WhatIf is enabled: no WSUS mutation will be performed by this run. Diagnostic logging and local log retention continue.'
             Log 'Policy simulation uses the current WSUS catalogue, not hypothetical updates from a synchronization this run did not start.'
@@ -1442,7 +1516,7 @@ function Invoke-WSUSApprover {
         Log ('Read subscription selections: {0} product categories and {1} classifications.' -f
             $selection.CategoryTypes.Count, $selection.ClassificationIds.Count)
         Invoke-WsusUpdateProcessing -Wsus $wsus -Selection $selection -Policy $policy -Group $group `
-            -Approve:$AutoApprove -Upgrades:$IncludeUpgrades -Counts $counts
+            -Approve:$AutoApprove -Upgrades:$IncludeUpgrades -RetireProducts:$RetireDeselectedProducts -Counts $counts
     }
     catch {
         $errorRecord = $_
