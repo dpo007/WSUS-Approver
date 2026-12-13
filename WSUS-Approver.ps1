@@ -1,29 +1,18 @@
 <#
 .SYNOPSIS
-    Validates WSUS policy configuration and synchronizes a WSUS server.
+    Synchronizes WSUS and conservatively filters updates.
 
 .DESCRIPTION
-    This intermediate version is not production ready. It can synchronize WSUS,
-    but policy declination, approval, and restoration are not implemented. It
-    reads the current subscription after synchronization handling. The internal
-    lifecycle check preserves expired, superseded, already-declined and WSUS
-    infrastructure updates before ordinary policy evaluation. Only a published
-    update with known, valid lifecycle metadata continues to subscription and
-    category checks. Supersedence alone does not justify automatic declination;
-    native WSUS maintenance handles cleanup, which this script does not run.
-    Previously declined updates are not restored. The internal
-    subscription evaluator requires a selected classification and at least one
-    selected product (directly or through its family or company). Unresolved
-    metadata and WSUS infrastructure updates are preserved for review. The
-    internal category evaluator detects explicit release and OS host exclusions
-    and preserves material ambiguity. The internal language evaluator uses
-    WSUS-supported update languages and preserves missing or unclear metadata.
-    A finding of no detected exclusion does not establish client applicability
-    or authorize a write. This command does not evaluate catalogue updates or
-    simulate update policy.
-    It returns exit code 50 rather
-    than reporting incomplete policy work as success.
-    It never deletes update metadata or content.
+    Synchronizes WSUS by default, then declines clearly excluded active updates
+    only when existing approvals, reported client need and incomplete evidence
+    do not veto the action. Automatic approval is opt-in and targets only an
+    explicitly named group. Expired, superseded, declined and infrastructure
+    updates are preserved. Native WSUS handles client applicability and
+    maintenance; this script never deletes updates or restores declined ones.
+    Reported client status can be incomplete or stale; no reported need is not
+    proof of future inapplicability. Title-based exclusions can miss localized
+    or unrecognized titles. Real WSUS metadata validation remains work for #11;
+    this version has not been production validated.
     Requires Windows PowerShell 5.1 Desktop in a 64-bit process and the UpdateServices module.
     Diagnostics are written to the logs directory and to the error stream on failure.
 
@@ -43,7 +32,7 @@
     Host architecture is distinct from a package's binary architecture.
     Neutral and mixed hosts are not excluded by architecture; materially
     ambiguous packages are preserved for review. Missing labels are not proof
-    of client applicability. Runtime processing is gated.
+    of client applicability.
 
 .PARAMETER AllowedLanguages
     Allowed WSUS language codes, defaulting to en-us and en-gb. Codes are
@@ -59,27 +48,32 @@
 
 .PARAMETER WhatIf
     Report proposed WSUS mutations without performing them. Existing
-    synchronizations are still awaited; policy simulation is not implemented.
+    synchronizations are still awaited; simulation uses the current catalogue.
 
 .PARAMETER Confirm
     Request native PowerShell confirmation before WSUS mutations.
 
 .PARAMETER AutoApprove
-    Request automatic approval. This is not implemented and is rejected.
+    Enable automatic installation approval for eligible updates in ApprovalGroup.
+    Existing administrative approvals and uncertain updates are preserved.
+
+.PARAMETER ApprovalGroup
+    Explicit WSUS computer group name. Required with AutoApprove; must resolve
+    uniquely and may not be specified without AutoApprove.
 
 .PARAMETER IncludeUpgrades
-    Request upgrade approval; requires AutoApprove. Approval is not implemented.
+    Permit eligible upgrades to be approved; requires AutoApprove and an
+    explicit ApprovalGroup. Subscription and all policy checks still apply.
 
 .NOTES
     The script logs its actions to a uniquely named log file in the 'logs' directory under its root.
     Its per-execution logs older than 30 days are removed on a best-effort basis at startup.
     Synchronization is enabled by default and is a WSUS write. -WhatIf prevents
-    a new synchronization and any future update mutations; local diagnostics
+    a new synchronization and all update mutations; local diagnostics
     and log retention still run. If synchronization is already active, it is
     not started or stopped, and the script waits for it to finish.
-    Any future policy simulation will use the current WSUS catalogue, not
+    Policy simulation uses the current WSUS catalogue, not
     hypothetical updates from a synchronization this run did not start.
-    Update policy simulation is not implemented.
     The wait is limited to two hours, polling every ten seconds to limit API load.
     Native -Confirm requests confirmation; the default ConfirmPreference does
     not prompt for this medium-impact operation during ordinary unattended runs.
@@ -100,7 +94,9 @@
     Exit codes: 0 success; 1 unexpected; 10 OS; 11 edition; 12 version; 13 architecture;
     14 missing WSUS module; 15 module load; 20 parameter configuration; 30 connection;
     31 permissions; 40 synchronization failure; 41 synchronization timeout;
-    50 processing unavailable/failure; 51 partial processing failure.
+    50 processing failure before an update mutation; 51 processing failure
+    after an update mutation was attempted, which may have changed server state.
+    A summary reports evaluated and preserved updates and mutation outcomes.
     PowerShell parameter-binding errors occur before the script body and are not logged or
     assigned the script's standardized exit codes.
     Repository: https://github.com/dpo007/WSUS-Approver
@@ -109,36 +105,37 @@
 .EXAMPLE
     .\WSUS-Approver.ps1 -AllowedCategories X64
 
-    Starts synchronization if idle. Update processing remains gated and returns
-    exit code 50.
+    Starts synchronization if idle, then conservatively declines excluded updates.
 
 .EXAMPLE
     .\WSUS-Approver.ps1 -AllowedCategories X64 -WhatIf
 
-    Reports the proposed synchronization but does not start it. The existing
-    catalogue is used; policy simulation is not yet implemented.
+    Simulates synchronization and update actions using the existing catalogue.
 
 .EXAMPLE
     .\WSUS-Approver.ps1 -AllowedCategories X64 -Confirm
 
-    Requests native PowerShell confirmation before starting synchronization.
+    Requests native confirmation before each WSUS mutation.
 
 .EXAMPLE
     .\WSUS-Approver.ps1 -AllowedCategories X64, Beta -NoSync
 
-    Configures X64 host and Beta permissions, not Preview. Skips a new
-    synchronization and still stops at the exit-code-50 policy gate.
+    Configures X64 host and Beta permissions, not Preview, without starting sync.
 
 .EXAMPLE
     .\WSUS-Approver.ps1 -AllowedCategories X64 -AllowedLanguages en -NoSync
 
-    Allows generic English and its regional variants in the internal evaluator.
-    Update processing remains gated and returns exit code 50.
+    Allows generic English and its regional variants.
 
 .EXAMPLE
     .\WSUS-Approver.ps1 -AllowedCategories X64 -AllowedLanguages @() -NoSync
 
     Disables language filtering and skips update-language metadata reads.
+
+.EXAMPLE
+    .\WSUS-Approver.ps1 -AllowedCategories X64 -AutoApprove -ApprovalGroup 'Pilot'
+
+    Enables eligible installation approvals for the explicitly selected group.
 #>
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param (
@@ -149,7 +146,8 @@ param (
     [string[]]$AllowedLanguages = @('en-us', 'en-gb'),
     [switch]$NoSync,
     [switch]$AutoApprove,
-    [switch]$IncludeUpgrades
+    [switch]$IncludeUpgrades,
+    [string]$ApprovalGroup
 )
 
 # All runtime and WSUS work is gated behind the preflight below. Keep this bootstrap
@@ -165,6 +163,7 @@ $script:logFile = Join-Path $script:logFolder (
 $script:diagnosticsLogAvailable = $false
 $script:currentStage = 'startup'
 $script:mutationAttempted = $false
+$script:approvalGroupSpecified = $PSBoundParameters.ContainsKey('ApprovalGroup')
 
 #region Function Definitions
 function Log {
@@ -888,6 +887,242 @@ function Get-UpdatePolicyFinding {
     )
 }
 
+function Get-ApprovalTarget {
+    param ($Wsus, [string]$Name)
+
+    $configuration = $Wsus.GetConfiguration()
+    if ($null -eq $configuration -or $configuration.IsReplicaServer -isnot [bool]) {
+        throw (New-ExitCodeException -ExitCode 20 -Message 'WSUS replica configuration is unavailable.')
+    }
+    if ($configuration.IsReplicaServer) {
+        throw (New-ExitCodeException -ExitCode 20 -Message 'Automatic approval is unavailable on a replica WSUS server.')
+    }
+
+    $groups = $Wsus.GetComputerTargetGroups()
+    if ($null -eq $groups) {
+        throw (New-ExitCodeException -ExitCode 20 -Message 'WSUS did not return the approval groups.')
+    }
+    $matches = @($groups | Where-Object { $_.Name -ieq $Name.Trim() })
+    if ($matches.Count -ne 1 -or $matches[0].Id -isnot [guid] -or $matches[0].Id -eq [guid]::Empty) {
+        throw (New-ExitCodeException -ExitCode 20 -Message (
+            'ApprovalGroup "{0}" is missing, ambiguous or has an invalid identity.' -f $Name
+        ))
+    }
+    return $matches[0]
+}
+
+function Get-UpdateApprovalSafety {
+    param ($Update)
+
+    foreach ($name in @('IsApproved', 'HasStaleUpdateApprovals')) {
+        $property = $Update.PSObject.Properties[$name]
+        if ($null -eq $property -or $property.Value -isnot [bool]) {
+            return 'Approval information is incomplete.'
+        }
+        if ($property.Value) {
+            return 'An existing current or older-revision approval must be preserved.'
+        }
+    }
+
+    $approvals = $Update.GetUpdateApprovals()
+    if ($approvals -isnot [System.Collections.IList]) {
+        return 'The approval collection is unavailable.'
+    }
+    if ($approvals.Count -gt 0) {
+        return 'Existing administrative approval decisions must be preserved.'
+    }
+    return $null
+}
+
+function Get-ClientStatusSafety {
+    param ($Update)
+
+    # Check local and reported downstream clients; neither result predicts
+    # future applicability or captures clients that have not reported.
+    foreach ($downstream in @($false, $true)) {
+        $scope = New-Object Microsoft.UpdateServices.Administration.ComputerTargetScope
+        $scope.IncludeDownstreamComputerTargets = $downstream
+        $summary = $Update.GetSummary($scope)
+        if ($null -eq $summary) {
+            return 'Client status summary is unavailable.'
+        }
+        foreach ($name in @('NotInstalledCount', 'DownloadedCount', 'FailedCount', 'InstalledPendingRebootCount', 'UnknownCount')) {
+            $property = $summary.PSObject.Properties[$name]
+            if ($null -eq $property -or $property.Value -isnot [int] -or $property.Value -lt 0) {
+                return ('Client status {0} is unavailable or invalid.' -f $name)
+            }
+            if ($property.Value -gt 0) {
+                return ('Client status {0} is {1}; preserve reported need or uncertainty.' -f $name, $property.Value)
+            }
+        }
+    }
+    return $null
+}
+
+function Invoke-UpdateMutation {
+    [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
+    param (
+        $Update,
+        $Group,
+        [ValidateSet('Decline', 'AcceptLicense', 'Approve')]
+        [string]$Action,
+        [hashtable]$Counts
+    )
+
+    $target = '{0} [{1}]' -f $Update.Title, $Update.Id
+    $description = switch ($Action) {
+        'Decline' { 'Decline update' }
+        'AcceptLicense' { 'Accept update license agreement' }
+        'Approve' { 'Approve update for installation in group {0}' -f $Group.Name }
+    }
+    Log ('Proposed operation: {0} on {1}.' -f $description, $target) -ForegroundColor Cyan
+    if (-not $PSCmdlet.ShouldProcess($target, $description)) {
+        if ($WhatIfPreference) {
+            $Counts.Simulated++
+            Log ('Simulated operation (WhatIf): {0} on {1}; no change was made.' -f $description, $target) -ForegroundColor Yellow
+            return 'Simulated'
+        }
+        $Counts.Skipped++
+        Log ('Skipped operation (confirmation declined): {0} on {1}.' -f $description, $target) -ForegroundColor Yellow
+        return 'Skipped'
+    }
+
+    Log ('Attempting operation: {0} on {1}.' -f $description, $target) -ForegroundColor Cyan
+    $Counts.Attempted++
+    $script:mutationAttempted = $true
+    try {
+        switch ($Action) {
+            'Decline' { $null = $Update.Decline() }
+            'AcceptLicense' { $null = $Update.AcceptLicenseAgreement() }
+            'Approve' { $null = $Update.Approve('Install', $Group) }
+        }
+    }
+    catch {
+        $Counts.Failed++
+        Log ('Failed operation: {0} on {1}; server state may have changed: {2}' -f
+            $description, $target, $_.Exception.Message) -ForegroundColor Red
+        throw
+    }
+
+    switch ($Action) {
+        'Decline' { $Counts.Declined++ }
+        'AcceptLicense' { $Counts.Accepted++ }
+        'Approve' { $Counts.Approved++ }
+    }
+    Log ('Completed operation: {0} on {1}.' -f $description, $target) -ForegroundColor Green
+    return 'Completed'
+}
+
+function Invoke-WsusUpdateProcessing {
+    param ($Wsus, [hashtable]$Selection, [hashtable]$Policy, $Group, [switch]$Approve, [switch]$Upgrades, [hashtable]$Counts)
+
+    # These are the original supported classifications, identified by WSUS GUID.
+    $permitted = @(
+        'e6cf1350-c01b-414d-a61f-263d14d133b4', 'e0789628-ce08-4437-be74-2495b842f43b',
+        'ebfc1fc5-71a4-4f7b-9aca-3b9a503104a0', 'b54e7d24-7add-428f-8b75-90a396fa584f',
+        '0fa1201d-4330-4fa8-8ae9-b877473b6441', '68c5b0a3-d1a6-4553-ae49-01d3a7827828',
+        'b4832bd8-e735-4761-8daf-37f882276dab', '28bc880e-0592-4cbf-8f95-c79b17911d5f',
+        'cd5ffd1e-e932-4e3a-bf74-18bf0b1bbd83'
+    )
+    if ($Upgrades) {
+        $permitted += '3689bdc8-b205-4af4-8d4a-a63924c5e9d5'
+    }
+
+    $updates = $Wsus.GetUpdates()
+    if ($null -eq $updates) {
+        throw 'WSUS did not return an update collection.'
+    }
+
+    foreach ($update in $updates) {
+        $Counts.Evaluated++
+        $identity = '{0} [{1}]' -f $update.Title, $update.Id
+        $finding = Get-UpdatePolicyFinding -Update $update -Selection $Selection -Policy $Policy
+        if ($null -eq $finding -or $finding.Status -notin @('Excluded', 'NoExclusion', 'Review')) {
+            throw ('Invalid policy finding for update {0}.' -f $identity)
+        }
+        $reason = $finding.Reasons -join ' '
+        if ($finding.Status -eq 'Review' -or ($finding.Status -eq 'NoExclusion' -and -not $Approve)) {
+            $Counts.Preserved++
+            Log ('Preserved {0}: {1}' -f $identity, $reason)
+            continue
+        }
+
+        $attemptsBeforeUpdate = $Counts.Attempted
+        try {
+            $approvalReason = Get-UpdateApprovalSafety -Update $update
+            if ($approvalReason) {
+                $Counts.Preserved++
+                Log ('Preserved {0}: {1}' -f $identity, $approvalReason) -ForegroundColor Yellow
+                continue
+            }
+
+            if ($finding.Status -eq 'Excluded') {
+                $clientReason = Get-ClientStatusSafety -Update $update
+                if ($clientReason) {
+                    $Counts.Preserved++
+                    Log ('Preserved {0}: {1} Policy: {2}' -f $identity, $clientReason, $reason) -ForegroundColor Yellow
+                    continue
+                }
+                Log ('Decline candidate {0}: {1}' -f $identity, $reason)
+                $null = Invoke-UpdateMutation -Update $update -Action Decline -Counts $Counts
+                continue
+            }
+
+            $classification = $update.GetUpdateClassification()
+            if ($null -eq $classification -or $classification.Id -isnot [guid] -or
+                $classification.Id.ToString() -notin $permitted) {
+                $Counts.Preserved++
+                Log ('Preserved {0}: classification is not permitted for automatic approval.' -f $identity)
+                continue
+            }
+
+            # Approving a bundle also approves its children, whose policy may differ.
+            $children = $update.GetRelatedUpdates('UpdatesBundledByThisUpdate')
+            if ($children -isnot [System.Collections.IList] -or $children.Count -gt 0) {
+                $Counts.Preserved++
+                Log ('Preserved {0}: bundled or unavailable child updates require review.' -f $identity)
+                continue
+            }
+
+            $license = $update.PSObject.Properties['RequiresLicenseAgreementAcceptance']
+            if ($null -eq $license -or $license.Value -isnot [bool]) {
+                $Counts.Preserved++
+                Log ('Preserved {0}: license acceptance requirement is unavailable.' -f $identity) -ForegroundColor Yellow
+                continue
+            }
+            Log ('Approval candidate {0}: {1}' -f $identity, $reason)
+            if ($license.Value) {
+                $result = Invoke-UpdateMutation -Update $update -Action AcceptLicense -Counts $Counts
+                if ($result -eq 'Skipped') {
+                    $Counts.Preserved++
+                    continue
+                }
+                if ($result -eq 'Completed') {
+                    $null = $update.Refresh()
+                    if ($update.RequiresLicenseAgreementAcceptance -isnot [bool] -or $update.RequiresLicenseAgreementAcceptance) {
+                        $Counts.Failed++
+                        throw 'License acceptance could not be confirmed after refreshing the update.'
+                    }
+                }
+                else {
+                    Log ('Approval simulation for {0} assumes the separately simulated license acceptance.' -f $identity)
+                }
+            }
+            $null = Invoke-UpdateMutation -Update $update -Group $Group -Action Approve -Counts $Counts
+        }
+        catch {
+            $cause = $_.Exception.GetBaseException()
+            if ($Counts.Attempted -eq $attemptsBeforeUpdate -and
+                $cause.GetType().FullName -eq 'Microsoft.UpdateServices.Administration.WsusObjectNotFoundException') {
+                $Counts.Preserved++
+                Log ('Preserved {0}: WSUS object was not found: {1}' -f $identity, $cause.Message) -ForegroundColor Yellow
+                continue
+            }
+            throw
+        }
+    }
+}
+
 function Assert-SynchronizationDeadline {
     param (
         $Timer,
@@ -1060,6 +1295,10 @@ function Invoke-WSUSApprover {
     $exitCode = 0
     $script:currentStage = 'startup'
     $script:mutationAttempted = $false
+    $counts = @{
+        Evaluated = 0; Preserved = 0; Attempted = 0; Declined = 0
+        Approved = 0; Accepted = 0; Simulated = 0; Skipped = 0; Failed = 0
+    }
 
     # Initialize logging before validation so unsupported runtimes can explain
     # why they cannot run. Logging itself falls back to standard error.
@@ -1081,25 +1320,25 @@ function Invoke-WSUSApprover {
 
         $policy = Get-EffectivePolicy -Categories $AllowedCategories -Languages $AllowedLanguages `
             -Approve:$AutoApprove -Upgrades:$IncludeUpgrades
+        if ($AutoApprove -and [string]::IsNullOrWhiteSpace($ApprovalGroup)) {
+            throw (New-ExitCodeException -ExitCode 20 -Message 'AutoApprove requires a nonempty ApprovalGroup.')
+        }
+        if (-not $AutoApprove -and $script:approvalGroupSpecified) {
+            throw (New-ExitCodeException -ExitCode 20 -Message 'ApprovalGroup requires AutoApprove.')
+        }
         $languageSummary = if ($policy.Languages.Count -eq 0) { 'all languages' } else { $policy.Languages -join ', ' }
         Log ('Effective configuration: server={0}; port={1}; SSL={2}; categories={3}; languages={4}' -f
             $WsusServer, $Port, $UseSSL.IsPresent, ($policy.Categories -join ', '), $languageSummary)
-        Log ('Policy: synchronization={0}; policy declination=enabled but unavailable; auto-approval={1}; upgrades={2}' -f
-            (-not $NoSync), $AutoApprove.IsPresent, $IncludeUpgrades.IsPresent)
+        Log ('Policy: synchronization={0}; policy declination=enabled; auto-approval={1}; upgrades={2}; approval group={3}' -f
+            (-not $NoSync), $AutoApprove.IsPresent, $IncludeUpgrades.IsPresent, $ApprovalGroup)
         if ($WhatIfPreference) {
             Log 'WhatIf is enabled: no WSUS mutation will be performed by this run. Diagnostic logging and local log retention continue.'
-            Log 'Any future policy simulation will use the current WSUS catalogue, not hypothetical updates from a synchronization this run did not start. Policy simulation is not implemented.'
+            Log 'Policy simulation uses the current WSUS catalogue, not hypothetical updates from a synchronization this run did not start.'
         }
 
         $runtimeResult = Test-RuntimePrerequisites -Runtime $runtime
         if ($runtimeResult.ExitCode -ne 0) {
             throw (New-ExitCodeException -ExitCode $runtimeResult.ExitCode -Message $runtimeResult.Message)
-        }
-
-        if ($AutoApprove) {
-            throw (New-ExitCodeException -ExitCode 50 -Message (
-                'AutoApprove not implemented; no synchronization or update processing was attempted.'
-            ))
         }
 
         $script:currentStage = 'module'
@@ -1140,18 +1379,29 @@ function Invoke-WSUSApprover {
             throw
         }
 
+        $group = $null
+        if ($AutoApprove) {
+            $group = Get-ApprovalTarget -Wsus $wsus -Name $ApprovalGroup
+            Log ('Explicit approval group: {0} [{1}].' -f $group.Name, $group.Id)
+        }
+
         $script:currentStage = 'synchronization'
         Invoke-WsusSynchronization -Subscription $subscription -WsusServer $WsusServer -Port $Port `
             -UseSSL:$UseSSL -SkipStart:$NoSync
 
         $script:currentStage = 'processing'
         $selection = Get-WsusSubscriptionSelection -Wsus $wsus
-        Log ('Read subscription selections: {0} product categories and {1} classifications. No update policy was run.' -f
+        Log ('Read subscription selections: {0} product categories and {1} classifications.' -f
             $selection.CategoryTypes.Count, $selection.ClassificationIds.Count)
-        throw (New-ExitCodeException -ExitCode 50 -Message 'Policy-based update processing and policy simulation are not implemented; no updates were declined, approved, restored, or deleted.')
+        Invoke-WsusUpdateProcessing -Wsus $wsus -Selection $selection -Policy $policy -Group $group `
+            -Approve:$AutoApprove -Upgrades:$IncludeUpgrades -Counts $counts
     }
     catch {
         $errorRecord = $_
+
+        if ($script:currentStage -eq 'processing' -and $counts.Failed -eq 0) {
+            $counts.Failed++
+        }
 
         # Prefer an explicit preflight code. For later failures, the stage and
         # whether a write was attempted determine how safely the run can retry.
@@ -1187,6 +1437,9 @@ function Invoke-WSUSApprover {
         Write-FailureDiagnostic -ErrorRecord $errorRecord -ExitCode $exitCode
     }
     finally {
+        Log ('Summary: evaluated={0}; preserved={1}; attempted={2}; declined={3}; approved={4}; licenses accepted={5}; simulated={6}; skipped={7}; failed={8}.' -f
+            $counts.Evaluated, $counts.Preserved, $counts.Attempted, $counts.Declined, $counts.Approved,
+            $counts.Accepted, $counts.Simulated, $counts.Skipped, $counts.Failed)
         Log ('Exit code: {0}' -f $exitCode)
     }
 

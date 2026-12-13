@@ -1,20 +1,16 @@
 # WSUS Automatic Approval/Declination
 
-## Status: intermediate implementation, not production ready
+## Status: operational workflow, not production validated
 
-WSUS-Approver is being redesigned as WSUS-UpdateManager 2.0. **Do not deploy
-this intermediate version to production.** It validates the new policy
-configuration, can synchronize WSUS, and uses native PowerShell
-`ShouldProcess` authorization for that synchronization. It reads the current subscription but
-does not enumerate or change updates, and update-policy simulation is not
-implemented. The shared internal policy evaluator applies lifecycle protection
-before subscription, category and language filtering, and is tested with isolated
-fixtures. The command does not run it against the catalogue.
-Policy-based declination is intended to be the default in the final workflow;
-it is currently blocked because final action selection is incomplete. A run
-that reaches this gate returns
-**exit code 50**, not success. Automatic approval and upgrade approval are
-also unavailable; requesting them fails before synchronization.
+WSUS-Approver synchronizes WSUS and conservatively declines active updates
+with a clear administrative policy exclusion. It preserves existing approvals,
+reported client need and material uncertainty. Installation approval is
+explicitly opt-in and requires a named target group. Native PowerShell
+`ShouldProcess` authorizes each WSUS write.
+
+**Do not deploy this version to production.** Acceptance against representative
+real WSUS metadata remains part of #11; the workflow has not been production
+validated.
 
 The script manages update policy, not WSUS maintenance. It does not permanently
 delete update metadata, remove content, perform database maintenance or run
@@ -39,15 +35,15 @@ mandatory-parameter prompt.
 | `-NoSync` | false | Do not start a new synchronization; wait for an existing one. |
 | `-WhatIf` | false | Use native PowerShell `ShouldProcess` to report and skip WSUS writes. Existing synchronizations are still awaited. |
 | `-Confirm` | false | Request native PowerShell confirmation before WSUS writes. |
-| `-AutoApprove` | false | Request automatic approval; currently rejected as unavailable. |
-| `-IncludeUpgrades` | false | Request upgrade approval; requires `-AutoApprove`, which is currently unavailable. |
+| `-AutoApprove` | false | Enable installation approval for eligible updates in the explicitly selected group. |
+| `-ApprovalGroup` | none | Explicit, unambiguous WSUS computer group name; required with `-AutoApprove`. |
+| `-IncludeUpgrades` | false | Permit eligible upgrades for approval; requires `-AutoApprove` and `-ApprovalGroup`. |
 
 `AllowedCategories` must include at least one of `X64`, `X86`, `ARM64` or
 `IA64`. `Preview` and `Beta` are optional independent release-type permissions:
 neither authorizes an architecture, and when both release types apply both
 permissions are required. Production releases need no release-type permission.
-These rules are implemented in the internal category evaluator, not run by the
-command against the catalogue.
+These rules are evaluated against the current catalogue.
 
 Categories are case-insensitive, trimmed and deduplicated. Empty or
 whitespace-only entries and unsupported names are rejected, as are lists
@@ -71,26 +67,29 @@ are logged when the script body is reached.
 ### Examples
 
 ```powershell
-# Starts synchronization if idle, then exits 50 at the policy gate.
+# Starts synchronization if idle, then conservatively declines exclusions.
 .\WSUS-Approver.ps1 -AllowedCategories X64
 
 # Starts no new synchronization; still waits if another sync is in progress.
 .\WSUS-Approver.ps1 -AllowedCategories X64, ARM64 -NoSync
 
-# Configures X64 and Beta (not Preview); skips starting sync and exits 50.
+# Configures X64 and Beta (not Preview); skips starting sync.
 .\WSUS-Approver.ps1 -AllowedCategories X64, Beta -NoSync
 
-# Reports but does not start synchronization. Existing syncs are not stopped.
+# Simulates synchronization and update actions without WSUS writes.
 .\WSUS-Approver.ps1 -AllowedCategories X64 -WhatIf
 
-# Requests native confirmation before starting synchronization.
+# Requests native confirmation before each WSUS write.
 .\WSUS-Approver.ps1 -AllowedCategories X64 -Confirm
 
-# Explicitly selects unrestricted languages; policy processing is still unavailable.
+# Explicitly selects unrestricted languages.
 .\WSUS-Approver.ps1 -AllowedCategories X64, Beta -AllowedLanguages @() -NoSync
 
-# Allows generic English and all regional English variants in the evaluator.
+# Allows generic English and all regional English variants.
 .\WSUS-Approver.ps1 -AllowedCategories X64 -AllowedLanguages en -NoSync
+
+# Opt in to approval for a specific pilot group.
+.\WSUS-Approver.ps1 -AllowedCategories X64 -AutoApprove -ApprovalGroup 'Pilot'
 ```
 
 ### Breaking changes and migration
@@ -104,17 +103,17 @@ are logged when the script body is reached.
 - `-Reset` is removed. Automatic restoration is deferred beyond 2.0; where
   metadata is retained, use supported WSUS administration to reinstate a
   previously declined update to Not Approved manually.
-- `-DeclineOnly` is removed: policy declination is intended to be the default
-  and `-AutoApprove` is opt-in. Neither update operation is enabled yet.
+- `-DeclineOnly` is removed: policy declination is the default and
+  `-AutoApprove` is opt-in.
 - `-DryRun` is obsolete and rejected by native parameter binding. Use
   `-WhatIf` to prevent WSUS writes, or `-NoSync` to skip only a new
   synchronization. `-NoSync` is not a simulation: it still waits for an
-  existing synchronization and then reaches the policy-processing gate.
+  existing synchronization and then processes updates.
 - `-WhatIf` and `-Confirm` use PowerShell's native `ShouldProcess` behavior.
   WhatIf reports a proposed synchronization and skips its start. Confirmation
   is requested explicitly by `-Confirm` or by a standard PowerShell
   `ConfirmPreference` that applies to the medium-impact operation.
-- `-IncludeUpgrades` now requires `-AutoApprove`; neither can currently run.
+- `-IncludeUpgrades` requires `-AutoApprove` and a named approval group.
 
 The script filename and repository branding remain unchanged during this work.
 
@@ -130,14 +129,14 @@ including with `-NoSync` or `-WhatIf`. If `-NoSync` is specified and WSUS is
 idle, no sync is started, no authorization prompt is shown, and no previous
 result is required.
 
-`-WhatIf` prevents this run from starting synchronization and prevents any
-future WSUS update mutations. It still initializes and writes the local
+`-WhatIf` prevents this run from starting synchronization and prevents all
+WSUS update mutations. It still initializes and writes the local
 diagnostic log and runs the existing 30-day log-retention mechanism. An already
 running synchronization is neither started nor stopped; it is awaited, as in
-ordinary execution. A future policy simulation would use the catalogue
+ordinary execution. Policy simulation uses the catalogue
 available on WSUS, not hypothetical updates from a synchronization this run
-did not start. No policy decisions are currently simulated, and the run reaches
-the existing exit-code-50 processing gate.
+did not start. Separately simulated license acceptance is only a prerequisite
+for a proposed approval, not an actual acceptance.
 
 `-Confirm` requests native confirmation. `ConfirmImpact` is `Medium`, below
 PowerShell's default `ConfirmPreference` of `High`, so ordinary scheduled
@@ -177,8 +176,8 @@ If a fresh result cannot be established, the script does not rely on a stale
 success: it waits until the deadline and returns 41, or returns 40 for an
 ambiguous failed/canceled history record observed after an existing sync. This
 conservative identity check may reject a sync when WSUS does not expose a
-distinguishable record. API exceptions are retained in diagnostics. No update
-changes occur after any synchronization outcome in this intermediate version.
+distinguishable record. API exceptions are retained in diagnostics. Update
+processing does not start after a synchronization failure or timeout.
 
 ## Subscription matching
 
@@ -186,7 +185,10 @@ After synchronization handling, the script reads a fresh subscription's
 selected categories and classifications once. Empty collections mean nothing
 is selected; a missing or malformed collection is a processing failure
 (code 50), and a verifiable permission failure returns code 31. These reads
-do not enumerate the update catalogue.
+are followed by one enumeration using
+[`IUpdateServer.GetUpdates()`](https://learn.microsoft.com/en-us/previous-versions/ms822787(v=msdn.10)),
+which returns the latest revision of each update, including declined and
+superseded updates.
 
 The internal evaluator requires **both** a selected classification and an
 associated product selected directly or through its family or company. It
@@ -313,11 +315,49 @@ Subscription, category, language and combined evaluations use the same finding:
 Findings carry readable reasons. `Review` takes precedence over `Excluded`,
 while retaining reasons from completed checks. No finding by itself authorizes
 approval or declination. The shared evaluator applies lifecycle protection
-before subscription, category and language checks. Future action selection must
-preserve administrative approvals, reported client need and material
-uncertainty. Final operational action selection remains work for #10.
-The current command does not evaluate catalogue updates, simulate policy, or
-select any update action; it still stops at the exit-code-50 gate.
+before subscription, category and language checks.
+
+## Operational decisions
+
+Only clearly `Excluded` active updates can be declined. The script checks
+[`IUpdate.GetUpdateApprovals()`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms747154(v=vs.85)),
+`IsApproved`, and `HasStaleUpdateApprovals`; it preserves existing decisions,
+including approvals for older revisions. This is important because
+[`Decline()` removes approvals for all revisions](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms747138(v=vs.85)).
+It also checks local and reported downstream client summaries using
+[`IUpdate.GetSummary(ComputerTargetScope)`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/bb530768(v=vs.85)).
+Reported not-installed, downloaded, failed, pending-restart or unknown states,
+and missing or invalid summary data, veto declination.
+
+Status is a practical veto, not a coverage guarantee: clients may not have
+reported, reports may be stale, and zero reported need does not prove present
+or future inapplicability. Some unapproved updates may report unknown status
+and therefore be preserved. Run WSUS maintenance independently and coordinate
+concurrent administrative changes; WSUS does not provide a transaction around
+these reads and writes.
+
+With `-AutoApprove`, the named `-ApprovalGroup` must resolve uniquely before
+synchronization; replica servers cannot approve locally. No group, including
+All Computers, is selected implicitly. Only published active updates with a
+confirmed subscription match, `NoExclusion`, a permitted classification and
+no existing or stale approval are candidates. The original classification set
+is identified by [WSUS classification GUID](https://learn.microsoft.com/en-us/powershell/module/updateservices/get-wsusclassification?view=windowsserver2025-ps):
+Critical Updates, Definition Updates, Drivers, Feature
+Packs, Security Updates, Service Packs, Tools, Update Rollups and Updates.
+Upgrades require `-IncludeUpgrades` and still undergo the same subscription,
+category, language and group checks. Upgrade approvals can change client OS
+versions; select products and groups carefully. Bundled updates are preserved
+because approving a bundle also approves its children.
+
+WSUS group approvals can be inherited and can interact across groups. To avoid
+changing existing installation, removal, deadline or other decisions, this
+script preserves an update if it finds an existing approval in any group.
+This intentionally conservative rule can skip otherwise approvable updates.
+An eligible update requiring a license is accepted only with `-AutoApprove`
+and separate `ShouldProcess` authorization; the script refreshes the update
+and requires confirmation that acceptance is no longer required before
+approving. A denied or failed license acceptance prevents approval. Review
+applicable license terms before enabling unattended automatic approval.
 
 ## Runtime requirements and diagnostics
 
@@ -335,12 +375,17 @@ initialized or written, diagnostics fall back to standard error. Per-execution
 logs older than 30 days are removed on a best-effort basis; unrelated files and
 legacy rotating logs are left untouched. Connection and permission checks use
 read-only operations, not writes made solely to test permissions.
+The final summary counts evaluated and preserved updates, attempted update
+writes, completed declines, approvals and license acceptances, simulated and
+skipped update operations, and processing failures. Synchronization outcomes
+are logged separately. A failed WSUS mutation may have changed server state;
+review the log and WSUS before retrying.
 
 ### Exit codes
 
 | Code | Meaning | Status |
 | --- | --- | --- |
-| 0 | Completed successfully | Reserved for a future completed policy workflow |
+| 0 | Completed successfully | Implemented |
 | 1 | Unexpected failure | Implemented |
 | 10 | Unsupported operating system | Implemented |
 | 11 | Unsupported PowerShell edition | Implemented |
@@ -353,22 +398,14 @@ read-only operations, not writes made solely to test permissions.
 | 31 | Verifiable WSUS permission failure | Implemented |
 | 40 | Synchronization failure | Implemented |
 | 41 | Synchronization timeout | Implemented |
-| 50 | Processing failure or unavailable policy operation | Implemented |
-| 51 | Partial update-processing failure after a mutation attempt | Retained for future processing; update writes are currently gated |
+| 50 | Processing failure before an update mutation attempt | Implemented |
+| 51 | Processing failure after an update mutation attempt; server state may have changed | Implemented |
 
 ## Remaining work
 
-Native ShouldProcess authorization is implemented for synchronization; update
-mutations and policy simulation remain unavailable. Internal subscription
-matching and category filtering are simplified under #20, language filtering
-is implemented under #8, and the shared evaluator applies lifecycle
-protection from #7. Remaining work includes safe approval/upgrade eligibility
-in #10.
+Operational acceptance against real WSUS metadata is deferred to #11.
 Automatic restoration is deferred beyond 2.0 (#9); WSUS handles supersedence
-retirement and maintenance.
-The temporary blanket update-mutation regression guard remains until
-legitimate update mutation paths are introduced; the permanent-deletion
-prohibition remains in place.
+retirement and maintenance. Permanent deletion remains prohibited.
 
 ## Development and tests
 
