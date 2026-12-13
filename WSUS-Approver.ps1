@@ -463,9 +463,17 @@ function Get-WsusUpdateSubscriptionMetadata {
         [hashtable]$Selection
     )
 
-    $classification = $Update.GetUpdateClassification()
-    $products = $Update.GetUpdateCategories()
-    $productPaths = @(
+    $classification = $null
+    $productPaths = @()
+    $isInfrastructure = $null
+    $missingObject = $null
+
+    try {
+        $read = 'classification'
+        $classification = $Update.GetUpdateClassification()
+        $read = 'product associations'
+        $products = $Update.GetUpdateCategories()
+        $read = 'product category ancestry'
         foreach ($product in $products) {
             $category = $product
             $path = @()
@@ -479,14 +487,28 @@ function Get-WsusUpdateSubscriptionMetadata {
                 }
                 $category = $category.GetParentUpdateCategory()
             }
-            [pscustomobject]@{ Categories = $path }
+            $productPaths += [pscustomobject]@{ Categories = $path }
         }
-    )
+
+        $read = 'infrastructure status'
+        $isInfrastructure = $Update.IsWsusInfrastructureUpdate
+    }
+    catch {
+        # PowerShell can wrap the WSUS exception more than once, so a typed
+        # catch is not enough. Handle only the documented underlying cause.
+        $cause = $_.Exception.GetBaseException()
+        if ($cause.GetType().FullName -ne 'Microsoft.UpdateServices.Administration.WsusObjectNotFoundException') {
+            throw
+        }
+
+        $missingObject = [pscustomobject]@{ Read = $read; Message = $cause.Message }
+    }
 
     return [pscustomobject]@{
         ClassificationId = $classification.Id
         ProductPaths = $productPaths
-        IsInfrastructure = $Update.IsWsusInfrastructureUpdate
+        IsInfrastructure = $isInfrastructure
+        MissingObject = $missingObject
     }
 }
 
@@ -509,6 +531,11 @@ function Get-SubscriptionEligibility {
 
     $reasons = @()
     $uncertain = $false
+    if ($null -ne $Metadata.MissingObject) {
+        $reasons += ('A WSUS object was not found while reading {0}; preserve for review.' -f $Metadata.MissingObject.Read)
+        $uncertain = $true
+    }
+
     $classificationSelected = $false
     $classificationId = $Metadata.ClassificationId
     if ($classificationId -isnot [guid] -or $classificationId -eq [guid]::Empty) {
@@ -597,6 +624,7 @@ function Get-SubscriptionEligibility {
         ProductPaths = $Metadata.ProductPaths
         MatchedCategoryIds = @($matchedIds.Keys | Sort-Object)
         IsInfrastructure = $Metadata.IsInfrastructure
+        MissingObject = $Metadata.MissingObject
     }
 }
 
