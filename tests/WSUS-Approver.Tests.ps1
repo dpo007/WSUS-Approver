@@ -174,6 +174,7 @@ Export-ModuleMember -Function Get-WsusServer, Start-Sleep
             [switch]$CheckSimulatedDeadline,
             [switch]$CheckWhatIfOutput,
             [switch]$CheckAuthorizationDeadline,
+            [switch]$CheckDeadlineDuringAttemptLog,
             [switch]$CheckConfirmPreference,
             [switch]$NoSyncForDeadline,
             [switch]$CheckPartialFailure,
@@ -204,8 +205,11 @@ Export-ModuleMember -Function Get-WsusServer, Start-Sleep
             }
             $ErrorActionPreference = 'Continue'
             $stderrPath = Join-Path $script:fixtureRoot 'stderr.txt'
+            $launchPath = $script:fixtureScript
+            $launchArguments = $Arguments
             if ($CheckOutputShape -or $CheckEmptyLanguages -or $CheckTimeout -or $CheckSimulatedDeadline -or
-                $CheckWhatIfOutput -or $CheckAuthorizationDeadline -or $CheckConfirmPreference -or $CheckPartialFailure) {
+                $CheckWhatIfOutput -or $CheckAuthorizationDeadline -or $CheckDeadlineDuringAttemptLog -or
+                $CheckConfirmPreference -or $CheckPartialFailure) {
                 $wrapperPath = Join-Path $script:fixtureRoot 'CheckOutputShape.ps1'
                 @'
 param([string]$Target, [string]$Mode)
@@ -225,6 +229,9 @@ elseif ($Mode -eq 'confirmPreference') {
 }
 elseif ($Mode -eq 'authorizationDeadline') {
     $ConfirmPreference = 'Low'
+    . $Target -WsusServer 'wsus.invalid' -Port 8530 -AllowedCategories X64
+}
+elseif ($Mode -eq 'deadlineDuringAttemptLog') {
     . $Target -WsusServer 'wsus.invalid' -Port 8530 -AllowedCategories X64
 }
 else {
@@ -249,6 +256,31 @@ if ($Mode -eq 'authorizationDeadline') {
             $Timeout = [timespan]::Zero
         }
         & $deadlineImplementation -Timer $Timer -Timeout $Timeout
+    }
+}
+if ($Mode -eq 'deadlineDuringAttemptLog') {
+    $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '0'
+    $deadlineImplementation = ${function:Assert-SynchronizationDeadline}
+    function Assert-SynchronizationDeadline {
+        param($Timer, [timespan]$Timeout)
+        if ($env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED -eq '1') {
+            $Timeout = [timespan]::Zero
+        }
+        & $deadlineImplementation -Timer $Timer -Timeout $Timeout
+    }
+
+    $logImplementation = ${function:Log}
+    function Log {
+        param (
+            [string]$Message,
+            [System.ConsoleColor]$ForegroundColor = [System.ConsoleColor]::Gray
+        )
+
+        & $logImplementation -Message $Message -ForegroundColor $ForegroundColor
+        if ($Message -like 'Attempting operation: Start WSUS synchronization*') {
+            # Simulate the deadline expiring while the diagnostic entry is written.
+            $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '1'
+        }
     }
 }
 if ($Mode -in @('deadline', 'deadlineNoSync')) {
@@ -295,6 +327,9 @@ exit $result[0]
                 elseif ($CheckAuthorizationDeadline) {
                     $mode = 'authorizationDeadline'
                 }
+                elseif ($CheckDeadlineDuringAttemptLog) {
+                    $mode = 'deadlineDuringAttemptLog'
+                }
                 elseif ($CheckConfirmPreference) {
                     $mode = 'confirmPreference'
                 }
@@ -304,21 +339,74 @@ exit $result[0]
                 else {
                     $mode = 'shape'
                 }
-                if ($Responses.Count -gt 0) {
-                    $output = $Responses | & $PowerShellPath -NoLogo -NoProfile -File $wrapperPath $script:fixtureScript $mode 2> $stderrPath
+                $launchPath = $wrapperPath
+                $launchArguments = @($script:fixtureScript, $mode)
+            }
+
+            $processArguments = @('-NoLogo', '-NoProfile', '-File', $launchPath) + $launchArguments
+            $quotedArguments = foreach ($argument in $processArguments) {
+                $quotedArgument = [regex]::Replace([string]$argument, '(\\*)"', '$1$1\"')
+                $quotedArgument = [regex]::Replace($quotedArgument, '(\\+)$', '$1$1')
+                '"{0}"' -f $quotedArgument
+            }
+
+            $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $startInfo.FileName = $PowerShellPath
+            $startInfo.Arguments = $quotedArguments -join ' '
+            $startInfo.UseShellExecute = $false
+            $startInfo.CreateNoWindow = $true
+            $startInfo.RedirectStandardInput = $true
+            $startInfo.RedirectStandardOutput = $true
+            $startInfo.RedirectStandardError = $true
+
+            $childProcess = New-Object System.Diagnostics.Process
+            $childProcess.StartInfo = $startInfo
+            $processStarted = $false
+            try {
+                $processStarted = $childProcess.Start()
+                if (-not $processStarted) {
+                    throw ('Could not start PowerShell process "{0}".' -f $PowerShellPath)
                 }
-                else {
-                    $output = & $PowerShellPath -NoLogo -NoProfile -File $wrapperPath $script:fixtureScript $mode 2> $stderrPath
+
+                $standardOutputTask = $childProcess.StandardOutput.ReadToEndAsync()
+                $standardErrorTask = $childProcess.StandardError.ReadToEndAsync()
+
+                foreach ($response in $Responses) {
+                    $childProcess.StandardInput.WriteLine($response)
+                }
+                $childProcess.StandardInput.Close()
+
+                $processTimeoutSeconds = 15
+                if (-not $childProcess.WaitForExit($processTimeoutSeconds * 1000)) {
+                    $childProcessId = $childProcess.Id
+                    Stop-Process -Id $childProcessId -Force -ErrorAction SilentlyContinue
+                    if (-not $childProcess.WaitForExit(5000)) {
+                        throw ('PowerShell subprocess {0} did not exit after termination.' -f $childProcessId)
+                    }
+
+                    $standardOutput = $standardOutputTask.Result
+                    $standardError = $standardErrorTask.Result
+                    throw ('PowerShell subprocess {0} exceeded its {1}-second test timeout. Output: {2}{3}' -f
+                        $childProcessId, $processTimeoutSeconds, $standardOutput, $standardError)
+                }
+
+                $standardOutput = $standardOutputTask.Result
+                $standardError = $standardErrorTask.Result
+                $processExitCode = $childProcess.ExitCode
+            }
+            finally {
+                if ($processStarted) {
+                    if (-not $childProcess.HasExited) {
+                        Stop-Process -Id $childProcess.Id -Force -ErrorAction SilentlyContinue
+                        $null = $childProcess.WaitForExit(5000)
+                    }
+                    $childProcess.Dispose()
                 }
             }
-            elseif ($Responses.Count -gt 0) {
-                $output = $Responses | & $PowerShellPath -NoLogo -NoProfile -File $script:fixtureScript @Arguments 2> $stderrPath
-            }
-            else {
-                $output = & $PowerShellPath -NoLogo -NoProfile -File $script:fixtureScript @Arguments 2> $stderrPath
-            }
-            $processExitCode = $LASTEXITCODE
-            $stderr = Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue
+
+            [System.IO.File]::WriteAllText($stderrPath, $standardError)
+            $stderr = $standardError
+            $output = $standardOutput -split '\r?\n'
             return [pscustomobject]@{
                 ExitCode = $processExitCode
                 Output = ((@($output | ForEach-Object { $_.ToString() }) -join "`n") + "`n" + $stderr)
@@ -724,6 +812,19 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $result.Output | Should -Match 'Synchronization did not complete within two hours'
             $result.Operations | Should -Not -Contain 'start'
             $result.Operations | Should -Not -Contain 'sleep'
+        }
+
+        It 'rechecks the deadline after attempt logging and before the synchronization write' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -CheckDeadlineDuringAttemptLog
+
+            $result.ExitCode | Should -Be 41 -Because $result.Output
+            $result.Output | Should -Match 'Attempting operation: Start WSUS synchronization'
+            $result.Output | Should -Match 'Synchronization did not complete within two hours'
+            $result.Operations | Should -Not -Contain 'start'
+            $result.Operations | Should -Not -Contain 'sleep'
+            $result.Output | Should -Not -Match 'Synchronization completed successfully'
         }
 
         It 'polls running and stopping states before accepting the result' {

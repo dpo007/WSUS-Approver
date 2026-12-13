@@ -452,6 +452,7 @@ function Invoke-WsusSynchronization {
         if ($status -eq 'NotProcessing') {
             Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
             Log ('Attempting operation: {0} on {1}.' -f $action, $target) -ForegroundColor Cyan
+            Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
             $null = $Subscription.StartSynchronization()
             Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
             $startedHere = $true
