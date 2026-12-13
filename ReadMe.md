@@ -588,3 +588,9 @@ Invoke-Pester -Path .\tests\WSUS-UpdateManager.Tests.ps1
 ```
 
 Tests use isolated fake WSUS operations and do not connect to a live server.
+
+## License
+
+Original contributions by Cantankerous Contraptions are offered under the
+[MIT License](LICENSE). This notice does not grant rights to third-party
+material beyond those held by its respective copyright owners.
