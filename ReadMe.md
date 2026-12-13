@@ -88,14 +88,12 @@ Use native WSUS cleanup or a complementary maintenance tool separately when serv
 ```
 
 ## 🧪 Development and Tests
-Pester 5.7.1 is a development-only dependency for the regression tests; it is not required to run WSUS-Approver. Install it in each PowerShell edition used to run tests, since Windows PowerShell and PowerShell 7 may use separate module paths.
+Pester 6.3.0 is a development/testing dependency only; it is not required to run WSUS-Approver. Use Windows PowerShell 5.1 as the authoritative testing environment. PowerShell 7 may also be used as a secondary compatibility check.
 
-Install Pester for the current user:
+From the repository root, explicitly import the installed Pester version, report the PowerShell and Pester versions, and execute the tests:
 ```powershell
-Install-Module -Name Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Repository PSGallery
-```
-
-Run the tests from the repository root in PowerShell 5.1 or PowerShell 7:
-```powershell
+Import-Module Pester -RequiredVersion 6.3.0 -Force
+Write-Output "PowerShell: $($PSVersionTable.PSVersion)"
+Write-Output "Pester: $((Get-Module Pester).Version)"
 Invoke-Pester -Path .\tests\WSUS-Approver.Tests.ps1
 ```
