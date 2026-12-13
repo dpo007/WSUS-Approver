@@ -32,6 +32,8 @@ $script:historyCalls = 0
 if ($env:WSUS_APPROVER_TEST_SCENARIO -like 'op*') {
     Add-Type -TypeDefinition 'namespace Microsoft.UpdateServices.Administration {
         public enum PublicationState { Published, Expired }
+        public enum UpdateApprovalAction { Install, Uninstall, NotApproved, All }
+        public enum UpdateApprovalState { Pending, Active }
         public class UpdateLanguage { public const string All = "all"; }
         public class ComputerTargetScope { public bool IncludeDownstreamComputerTargets { get; set; } }
     }'
@@ -157,6 +159,12 @@ function Get-WsusServer {
     $script:testSubscription | Add-Member -MemberType ScriptMethod -Name GetUpdateCategories -Value {
         Write-TestOperation 'selectedCategories'
         if ($env:WSUS_APPROVER_TEST_SCENARIO -like 'op*') {
+            if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireUnresolvedAncestry') {
+                return ,@([pscustomobject]@{
+                    Id = [guid]'33333333-4444-5555-6666-777777777777'
+                    Type = 'ProductFamily'
+                })
+            }
             return ,@($script:product)
         }
         if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'categoryReadFailure') {
@@ -205,11 +213,18 @@ function Get-WsusServer {
                 return ,@($script:fixtureUpdate)
             }
             $title = if ($scenario -notlike 'opLicense*' -and
-                $scenario -match 'Decline|Needed|Unknown|Approved|MissingStatus|Stale|Expired|Review|Superseded|Infrastructure') {
+                ($scenario -match 'Decline|Needed|Unknown|Approved|MissingStatus|Stale|Expired|Review|Superseded|Infrastructure' -or
+                $scenario -in @('opRetireCategory', 'opRetireCategoryBundle', 'opRetireCombined'))) {
                 'Update Preview for Windows 11'
             }
             else {
                 'Security Update for Windows 11'
+            }
+            if ($scenario -eq 'opRetireArchitecture') {
+                $title = 'Security Update for Windows 11 for x86-based Systems (KB1234567)'
+            }
+            if ($scenario -eq 'opRetireBeta') {
+                $title = 'Microsoft Edge-Beta Channel Version 155'
             }
             $update = [pscustomobject]@{
                 Id = [pscustomobject]@{
@@ -219,27 +234,47 @@ function Get-WsusServer {
                 Title = $title
                 LegacyName = ''
                 PublicationState = [Microsoft.UpdateServices.Administration.PublicationState]::Published
-                IsSuperseded = ($scenario -eq 'opSuperseded')
-                IsDeclined = ($scenario -eq 'opAlreadyDeclined')
-                IsWsusInfrastructureUpdate = ($scenario -eq 'opInfrastructure')
-                IsApproved = ($scenario -eq 'opApproved')
-                HasStaleUpdateApprovals = ($scenario -eq 'opStale')
+                IsSuperseded = ($scenario -in @('opSuperseded', 'opRetireSuperseded'))
+                IsDeclined = ($scenario -in @('opAlreadyDeclined', 'opRetireAlreadyDeclined'))
+                IsWsusInfrastructureUpdate = ($scenario -in @('opInfrastructure', 'opRetireInfrastructure'))
+                IsApproved = ($scenario -eq 'opApproved' -or
+                    ($scenario -like 'opRetire*' -and $scenario -ne 'opRetireNoApprovalFlag'))
+                HasStaleUpdateApprovals = ($scenario -in @('opStale', 'opRetireStale'))
                 RequiresLicenseAgreementAcceptance = ($scenario -match 'License')
                 WasRefreshed = $false
             }
-            if ($scenario -eq 'opExpired') {
+            if ($scenario -in @('opExpired', 'opRetireExpired')) {
                 $update.PublicationState = [Microsoft.UpdateServices.Administration.PublicationState]::Expired
             }
             if ($scenario -eq 'opReview') {
                 $update.Title = ''
             }
+            if ($scenario -eq 'opRetireInvalidFlag') {
+                $update.HasStaleUpdateApprovals = 'unknown'
+            }
             $update | Add-Member ScriptMethod GetUpdateClassification {
+                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireClassification') {
+                    return [pscustomobject]@{ Id = [guid]'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
+                }
                 if ($this.WasRefreshed -and $env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseClassificationAfterRefresh') {
                     return [pscustomobject]@{ Id = [guid]'5c9376ab-8ce6-464a-b136-22113dd69801' }
                 }
                 return $script:classification
             }
             $update | Add-Member ScriptMethod GetUpdateCategories {
+                $scenario = $env:WSUS_APPROVER_TEST_SCENARIO
+                if ($scenario -like 'opRetire*' -and
+                    $scenario -notin @('opRetireSelected', 'opRetireClassification', 'opRetireCategory',
+                        'opRetireLanguage', 'opRetireArchitecture', 'opRetireBeta')) {
+                    $other = [pscustomobject]@{
+                        Id = [guid]'22222222-3333-4444-5555-666666666666'
+                        Type = 'Product'
+                    }
+                    if ($scenario -eq 'opRetireUnresolvedProduct') { $other.Id = [guid]::Empty }
+                    $other | Add-Member ScriptMethod GetParentUpdateCategory { return $null }
+                    if ($scenario -eq 'opRetireShared') { return ,@($other, $script:product) }
+                    return ,@($other)
+                }
                 if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opUpgradeUnselected') {
                     return ,@([pscustomobject]@{
                         Id = [guid]'22222222-3333-4444-5555-666666666666'
@@ -250,6 +285,9 @@ function Get-WsusServer {
             }
             $update | Add-Member ScriptMethod GetRelatedUpdates {
                 param($relationship)
+                if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('opRetireBundle', 'opRetireCategoryBundle')) {
+                    return ,@([pscustomobject]@{ Title = 'Bundled child' })
+                }
                 if ($this.WasRefreshed -and $env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseBundleAfterRefresh') {
                     return ,@([pscustomobject]@{
                         Id = [pscustomobject]@{
@@ -262,12 +300,49 @@ function Get-WsusServer {
             }
             $update | Add-Member ScriptMethod GetSupportedUpdateLanguages {
                 $languages = New-Object System.Collections.Specialized.StringCollection
-                $null = $languages.Add('en-us')
+                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireLanguage') {
+                    $null = $languages.Add('fr-fr')
+                }
+                elseif ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireUncertainLanguage') {
+                    $null = $languages.Add('invalid language')
+                }
+                else {
+                    $null = $languages.Add('en-us')
+                }
                 return ,$languages
             }
             $update | Add-Member ScriptMethod GetUpdateApprovals {
                 Write-TestOperation 'approvals'
                 if ($env:WSUS_APPROVER_TEST_SCENARIO -like '*MissingApproval') { return $null }
+                if ($env:WSUS_APPROVER_TEST_SCENARIO -like 'opRetire*') {
+                    if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireEmptyApproval') { return ,@() }
+                    $approval = [pscustomobject]@{
+                        Id = [guid]'44444444-5555-6666-7777-888888888888'
+                        ComputerTargetGroupId = [guid]'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+                        UpdateId = [pscustomobject]@{
+                            UpdateId = $this.Id.UpdateId
+                            RevisionNumber = $this.Id.RevisionNumber
+                        }
+                        Action = [Microsoft.UpdateServices.Administration.UpdateApprovalAction]::Install
+                        State = [Microsoft.UpdateServices.Administration.UpdateApprovalState]::Active
+                    }
+                    switch ($env:WSUS_APPROVER_TEST_SCENARIO) {
+                        'opRetireInvalidApproval' { $approval.Action = 'Install' }
+                        'opRetireRemoval' { $approval.Action = [Microsoft.UpdateServices.Administration.UpdateApprovalAction]::Uninstall }
+                        'opRetireOtherDecision' { $approval.Action = [Microsoft.UpdateServices.Administration.UpdateApprovalAction]::NotApproved }
+                        'opRetireRevision' { $approval.UpdateId.RevisionNumber = 2 }
+                        'opRetireWrongIdentity' { $approval.UpdateId.UpdateId = [guid]::NewGuid() }
+                        'opRetireInvalidState' { $approval.State = 'Active' }
+                        'opRetireMissingGroupId' { $approval.ComputerTargetGroupId = [guid]::Empty }
+                        'opRetirePending' { $approval.State = [Microsoft.UpdateServices.Administration.UpdateApprovalState]::Pending }
+                    }
+                    if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireMixed') {
+                        $otherApproval = $approval.PSObject.Copy()
+                        $otherApproval.Action = [Microsoft.UpdateServices.Administration.UpdateApprovalAction]::Uninstall
+                        return ,@($approval, $otherApproval)
+                    }
+                    return ,@($approval)
+                }
                 if ($env:WSUS_APPROVER_TEST_SCENARIO -like '*OtherGroupApproval') { return ,@('existing decision') }
                 if ($this.WasRefreshed -and $env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseApprovalAfterRefresh') {
                     return ,@('new administrative decision')
@@ -277,21 +352,26 @@ function Get-WsusServer {
             $update | Add-Member ScriptMethod GetSummary {
                 param($scope)
                 Write-TestOperation ('summary-{0}' -f $scope.IncludeDownstreamComputerTargets)
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opMissingStatus') { return $null }
+                if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('opMissingStatus', 'opRetireMissingStatus')) { return $null }
                 return [pscustomobject]@{
                     NotInstalledCount = [int](
-                        $env:WSUS_APPROVER_TEST_SCENARIO -eq 'opNeeded' -or
-                        ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opDownstreamNeeded' -and $scope.IncludeDownstreamComputerTargets)
+                        $env:WSUS_APPROVER_TEST_SCENARIO -in @('opNeeded', 'opRetireNeeded') -or
+                        ($env:WSUS_APPROVER_TEST_SCENARIO -in @('opDownstreamNeeded', 'opRetireDownstreamNeeded') -and $scope.IncludeDownstreamComputerTargets)
                     )
-                    DownloadedCount = 0
-                    FailedCount = 0
-                    InstalledPendingRebootCount = 0
-                    UnknownCount = [int]($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opUnknown')
+                    DownloadedCount = [int]($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireDownloaded')
+                    FailedCount = [int]($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireFailed')
+                    InstalledPendingRebootCount = [int]($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetirePendingReboot')
+                    UnknownCount = if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireInvalidStatus') {
+                        'unknown'
+                    }
+                    else {
+                        [int]($env:WSUS_APPROVER_TEST_SCENARIO -in @('opUnknown', 'opRetireUnknown'))
+                    }
                 }
             }
             $update | Add-Member ScriptMethod Decline {
                 Write-TestOperation 'decline'
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opFailDecline') { throw 'Test decline failure' }
+                if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('opFailDecline', 'opRetireFailDecline')) { throw 'Test decline failure' }
                 $this.IsDeclined = $true
             }
             $update | Add-Member ScriptMethod AcceptLicenseAgreement {
@@ -327,6 +407,7 @@ function Get-WsusServer {
                 'opIdentityZeroRevisionDecline' { $update.Id.RevisionNumber = 0 }
                 'opIdentityNegativeRevisionDecline' { $update.Id.RevisionNumber = -1 }
                 'opIdentityWrongTypeDecline' { $update.Id.UpdateId = 'not-a-guid' }
+                'opRetireIdentity' { $update.Id.RevisionNumber = 0 }
                 'opDistinctDeclineIdentities' {
                     $otherRevision = $update.PSObject.Copy()
                     $otherRevision.Id = [pscustomobject]@{
@@ -2051,6 +2132,171 @@ namespace Microsoft.UpdateServices.Administration {
     }
 
     Describe 'Operational update processing' {
+        It 'preserves an approved deselected product by default with the policy and veto in the log' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'opRetireValid' -ModulePath $script:fixtureModuleRoot
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            $result.Operations | Should -Not -Contain 'decline'
+            $result.Output | Should -Match 'existing current or older-revision approval.*Policy:.*No associated product is selected'
+            $result.Output | Should -Match 'retire deselected products=False'
+        }
+
+        It 'declines an approved deselected product only with explicit retirement and valid safeguards' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'opRetireValid' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts')
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            $result.Operations | Should -Contain 'decline'
+            $result.Operations | Should -Contain 'summary-False'
+            $result.Operations | Should -Contain 'summary-True'
+            $result.Output | Should -Match 'confirmed deselected-product exclusion.*existing current approval.*RetireDeselectedProducts'
+            $result.Output | Should -Match 'Confirmed existing installation approvals'
+            $result.Output | Should -Match 'Completed operation: Decline update and remove existing approvals across all revisions'
+            $result.Output | Should -Match 'retire deselected products=True'
+        }
+
+        It 'permits retirement with <Scenario> when all other safeguards pass' -TestCases @(
+            @{ Scenario = 'opRetirePending' },
+            @{ Scenario = 'opRetireCombined' }
+        ) {
+            param($Scenario)
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts')
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            $result.Operations | Should -Contain 'decline'
+            if ($Scenario -eq 'opRetireCombined') {
+                $result.Output | Should -Match 'No associated product is selected.*Preview'
+            }
+        }
+
+        It 'simulates retirement and warns in the native WhatIf target without mutations' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'opRetireValid' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts', '-WhatIf')
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            $result.Operations | Should -Not -Contain 'decline'
+            $result.Output | Should -Match 'What if: Performing the operation "Decline update and remove existing approvals across all revisions"'
+            $result.Output | Should -Match 'aaaaaaaa-1111-2222-3333-444444444444, revision 1'
+            $result.Output | Should -Match 'simulated=1'
+        }
+
+        It 'respects <Response> confirmation for retirement' -TestCases @(
+            @{ Response = 'Y'; Expected = $true },
+            @{ Response = 'N'; Expected = $false }
+        ) {
+            param($Response, $Expected)
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'opRetireValid' -ModulePath $script:fixtureModuleRoot -Responses @($Response) `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts', '-Confirm')
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            $result.Output | Should -Match 'Decline update and remove existing approvals across all revisions'
+            ($result.Operations -contains 'decline') | Should -Be $Expected
+        }
+
+        It 'preserves <Scenario> with retirement enabled: <Reason>' -TestCases @(
+            @{ Scenario = 'opRetireSelected'; Reason = 'Classification and an associated product are selected' },
+            @{ Scenario = 'opRetireShared'; Reason = 'Classification and an associated product are selected' },
+            @{ Scenario = 'opRetireClassification'; Reason = 'Classification is not selected' },
+            @{ Scenario = 'opRetireCategory'; Reason = 'Preview' },
+            @{ Scenario = 'opRetireArchitecture'; Reason = 'OS host architecture X86 is not allowed' },
+            @{ Scenario = 'opRetireBeta'; Reason = 'Beta is not allowed' },
+            @{ Scenario = 'opRetireLanguage'; Reason = 'languages outside' },
+            @{ Scenario = 'opRetireUnresolvedProduct'; Reason = 'Product associations or required ancestry are unresolved' },
+            @{ Scenario = 'opRetireUnresolvedAncestry'; Reason = 'Product associations or required ancestry are unresolved' },
+            @{ Scenario = 'opRetireUncertainLanguage'; Reason = 'unrecognized or ambiguous code' },
+            @{ Scenario = 'opRetireMissingApproval'; Reason = 'approval collection is unavailable' },
+            @{ Scenario = 'opRetireEmptyApproval'; Reason = 'approval decisions are unavailable' },
+            @{ Scenario = 'opRetireInvalidApproval'; Reason = 'approval action is unavailable, invalid or not installation' },
+            @{ Scenario = 'opRetireRemoval'; Reason = 'approval action is unavailable, invalid or not installation' },
+            @{ Scenario = 'opRetireOtherDecision'; Reason = 'approval action is unavailable, invalid or not installation' },
+            @{ Scenario = 'opRetireInvalidState'; Reason = 'Approval state is unavailable or invalid' },
+            @{ Scenario = 'opRetireMissingGroupId'; Reason = 'Approval identity or revision is missing' },
+            @{ Scenario = 'opRetireInvalidFlag'; Reason = 'Approval information is incomplete' },
+            @{ Scenario = 'opRetireMixed'; Reason = 'approval action is unavailable, invalid or not installation' },
+            @{ Scenario = 'opRetireNoApprovalFlag'; Reason = 'Existing administrative approval decisions' },
+            @{ Scenario = 'opRetireStale'; Reason = 'older-revision approval' },
+            @{ Scenario = 'opRetireRevision'; Reason = 'does not match the current revision' },
+            @{ Scenario = 'opRetireWrongIdentity'; Reason = 'does not match the current revision' },
+            @{ Scenario = 'opRetireNeeded'; Reason = 'NotInstalledCount' },
+            @{ Scenario = 'opRetireDownstreamNeeded'; Reason = 'NotInstalledCount' },
+            @{ Scenario = 'opRetireDownloaded'; Reason = 'DownloadedCount' },
+            @{ Scenario = 'opRetireFailed'; Reason = 'FailedCount' },
+            @{ Scenario = 'opRetirePendingReboot'; Reason = 'InstalledPendingRebootCount' },
+            @{ Scenario = 'opRetireUnknown'; Reason = 'UnknownCount' },
+            @{ Scenario = 'opRetireMissingStatus'; Reason = 'Client status summary is unavailable' },
+            @{ Scenario = 'opRetireInvalidStatus'; Reason = 'UnknownCount is unavailable or invalid' },
+            @{ Scenario = 'opRetireBundle'; Reason = 'Bundled or unavailable child updates' },
+            @{ Scenario = 'opRetireCategoryBundle'; Reason = 'bundled or unavailable child updates' },
+            @{ Scenario = 'opRetireExpired'; Reason = 'expired' },
+            @{ Scenario = 'opRetireSuperseded'; Reason = 'superseded' },
+            @{ Scenario = 'opRetireAlreadyDeclined'; Reason = 'already declined' },
+            @{ Scenario = 'opRetireInfrastructure'; Reason = 'infrastructure update' }
+        ) {
+            param($Scenario, $Reason)
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts', '-AutoApprove', '-ApprovalGroup', 'Pilot')
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            $result.Operations | Should -Not -Contain 'decline'
+            $result.Operations | Should -Not -Contain 'license'
+            $result.Operations | Should -Not -Contain 'approve-Install-Pilot'
+            $result.Output | Should -Match $Reason
+            $result.Output | Should -Match 'preserved=1'
+            if ($Scenario -in @('opRetireMissingApproval', 'opRetireRemoval', 'opRetireStale', 'opRetireNeeded', 'opRetireUnknown')) {
+                $result.Output | Should -Match 'Retirement consideration.*confirmed deselected-product exclusion.*RetireDeselectedProducts'
+                $result.Output | Should -Match 'Policy:.*No associated product is selected'
+            }
+        }
+
+        It 'does not approve a retirement candidate when AutoApprove is also enabled' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'opRetireValid' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts', '-AutoApprove', '-ApprovalGroup', 'Pilot')
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            $result.Operations | Should -Contain 'decline'
+            $result.Operations | Should -Not -Contain 'license'
+            $result.Operations | Should -Not -Contain 'approve-Install-Pilot'
+        }
+
+        It 'still requires an explicit approval group when retirement and AutoApprove are combined' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'opRetireValid' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts', '-AutoApprove')
+
+            $result.ExitCode | Should -Be 20 -Because $result.Output
+            $result.Operations | Should -Not -Contain 'GetUpdates'
+            $result.Operations | Should -Not -Contain 'decline'
+        }
+
+        It 'rejects invalid update identity before retirement is proposed' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'opRetireIdentity' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts')
+
+            $result.ExitCode | Should -Be 50 -Because $result.Output
+            $result.Operations | Should -Not -Contain 'decline'
+            $result.Output | Should -Match 'valid GUID and specific revision number'
+        }
+
+        It 'reports possible partial completion when retirement decline fails' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'opRetireFailDecline' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts')
+
+            $result.ExitCode | Should -Be 51 -Because $result.Output
+            $result.Operations | Should -Contain 'decline'
+            $result.Output | Should -Match 'Test decline failure'
+            $result.Output | Should -Match 'server state may have changed'
+        }
+
         It 'distinguishes identical titles by update GUID and revision in logs and WhatIf targets' {
             $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opDistinctDeclineIdentities' -ModulePath $script:fixtureModuleRoot `

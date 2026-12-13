@@ -3,9 +3,10 @@
 ## Status: operational workflow, not production validated
 
 WSUS-Approver synchronizes WSUS and conservatively declines active updates
-with a clear administrative policy exclusion. It preserves existing approvals,
-reported client need and material uncertainty. Installation approval is
-explicitly opt-in and requires a named target group. Native PowerShell
+with a clear administrative policy exclusion. It preserves existing approvals
+by default, reported client need and material uncertainty. Explicit retirement
+of qualifying deselected-product installation approvals is optional.
+Installation approval is explicitly opt-in and requires a named target group. Native PowerShell
 `ShouldProcess` authorizes each WSUS write.
 
 **Do not deploy this version to production.** Acceptance against representative
@@ -33,6 +34,7 @@ mandatory-parameter prompt.
 | `-AllowedCategories` | none | Required architecture permissions, with optional release-type permissions. |
 | `-AllowedLanguages` | `en-us`, `en-gb` | Allowed WSUS language codes. An explicitly empty array means unrestricted languages and skips language metadata reads. |
 | `-NoSync` | false | Do not start a new synchronization; wait for an existing one. |
+| `-RetireDeselectedProducts` | false | Consider declining qualifying deselected-product updates with existing installation approvals; safeguards still apply. |
 | `-WhatIf` | false | Use native PowerShell `ShouldProcess` to report and skip WSUS writes. Existing synchronizations are still awaited. |
 | `-Confirm` | false | Request native PowerShell confirmation before WSUS writes. |
 | `-AutoApprove` | false | Enable installation approval for eligible updates in the explicitly selected group. |
@@ -78,6 +80,9 @@ are logged when the script body is reached.
 
 # Simulates synchronization and update actions without WSUS writes.
 .\WSUS-Approver.ps1 -AllowedCategories X64 -WhatIf
+
+# Review explicit retirement proposals without starting a synchronization.
+.\WSUS-Approver.ps1 -AllowedCategories X64 -RetireDeselectedProducts -NoSync -WhatIf
 
 # Requests native confirmation before each WSUS write.
 .\WSUS-Approver.ps1 -AllowedCategories X64 -Confirm
@@ -319,7 +324,7 @@ before subscription, category and language checks.
 
 ## Operational decisions
 
-Only clearly `Excluded` active updates can be declined. The script checks
+Only clearly `Excluded` active updates can be declined. By default, the script checks
 [`IUpdate.GetUpdateApprovals()`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms747154(v=vs.85)),
 `IsApproved`, and `HasStaleUpdateApprovals`; it preserves existing decisions,
 including approvals for older revisions. This is important because
@@ -328,6 +333,37 @@ It also checks local and reported downstream client summaries using
 [`IUpdate.GetSummary(ComputerTargetScope)`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/bb530768(v=vs.85)).
 Reported not-installed, downloaded, failed, pending-restart or unknown states,
 and missing or invalid summary data, veto declination.
+
+`-RetireDeselectedProducts` is an explicit administrative exception to
+approval preservation, not a general permission to retire approved updates.
+The existing evaluator must definitively establish that no associated product
+or required selected ancestor matches, with no material uncertainty in any
+policy finding. A classification, architecture, language, Preview or Beta
+exclusion alone is insufficient; another exclusion may coexist with a
+confirmed deselected-product exclusion. Active publication, valid update GUID
+and specific revision, lifecycle and bundle protections still apply.
+
+The current revision must be marked approved, have no stale approvals, and
+return a nonempty approval collection. Every decision must have a valid
+approval and group identity, match the current update GUID and revision, have
+the native `Install` action and a valid active or pending state. Missing,
+contradictory, older-revision, removal or other decisions are preserved.
+Stale approvals are not traversed or moved. WSUS `Decline()` removes all
+revision approvals; the proposal and native confirmation explicitly warn of
+this. It does not uninstall updates already delivered to clients. No separate
+approval-removal operation is performed.
+
+Local and downstream client-status vetoes remain unchanged, including unknown
+status and unavailable or invalid summaries. Their reports can be stale or
+incomplete; zero reported need is not proof that no client needs an update.
+The opt-in grants no approval or license-acceptance permission and never turns
+a decline candidate into an approval candidate.
+
+Before authorizing retirement, use `-NoSync -WhatIf`, review actual per-update
+proposals and vetoes with the responsible administrator, and coordinate with
+independent maintenance and synchronization. Do not schedule unattended
+retirement until the proposed actions have been reviewed. WhatIf still writes
+local diagnostic logs and performs local log retention.
 
 Status is a practical veto, not a coverage guarantee: clients may not have
 reported, reports may be stale, and zero reported need does not prove present
@@ -412,9 +448,16 @@ review the log and WSUS before retrying.
 
 ## Remaining work
 
-Operational acceptance against real WSUS metadata is deferred to #11.
+Further read-only operational acceptance against real WSUS metadata remains
+part of #11; the retirement option has not been production validated.
 Automatic restoration is deferred beyond 2.0 (#9); WSUS handles supersedence
 retirement and maintenance. Permanent deletion remains prohibited.
+
+Restoring an earlier script and scheduled-task configuration stops future use
+of this option but does not reverse WSUS declines, removed approvals or
+accepted licenses. Assess any WSUS changes separately and use supported WSUS
+administration only with explicit authorization; not every effect is
+necessarily reversible.
 
 ## Development and tests
 
