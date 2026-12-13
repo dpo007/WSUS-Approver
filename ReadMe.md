@@ -379,6 +379,11 @@ initialized or written, diagnostics fall back to standard error. Per-execution
 logs older than 30 days are removed on a best-effort basis; unrelated files and
 legacy rotating logs are left untouched. Connection and permission checks use
 read-only operations, not writes made solely to test permissions.
+Per-update decision and action logs, including native confirmation targets,
+identify the update GUID and specific revision. If either is invalid or
+unavailable, processing stops without authorizing an operation for that update.
+Revision zero selects the latest revision in the WSUS API and is not a
+specific revision number.
 The final summary counts evaluated and preserved updates, attempted update
 writes, completed declines, approvals and license acceptances, simulated and
 skipped update operations, and processing failures. Synchronization outcomes
