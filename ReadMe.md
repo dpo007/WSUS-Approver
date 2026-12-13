@@ -3,6 +3,11 @@
 ## Overview
 This PowerShell script automates the approval and declination of updates in a **WSUS (Windows Server Update Services)** server. It builds upon the original script **`wsus-approval.ps1`**, acquired from [this GitHub repository](https://github.com/hkbakke/wsus-helpers), and introduces several key improvements.
 
+## Policy management and maintenance
+WSUS-Approver manages update policy by approving and declining updates. It does not permanently delete update metadata, remove update content, perform database maintenance, or run WSUS cleanup tools. Declining an update changes its policy state; it does not guarantee immediate cleanup from WSUS.
+
+Use native WSUS cleanup or a complementary maintenance tool separately when server maintenance is needed. The `-DeclineOnly` option skips approvals; it does not enable or perform deletion.
+
 ### **Original Script Source:**
 - **File Name:** `wsus-approval.ps1`
 - **Repository:** [hkbakke/wsus-helpers](https://github.com/hkbakke/wsus-helpers)
@@ -45,7 +50,7 @@ This PowerShell script automates the approval and declination of updates in a **
 ### **5️⃣ Optimized Execution & Error Handling**
 ✅ Sets **default error action to `Stop`** to ensure failures are caught
 
-✅ **Prevents unnecessary processing** on deselected updates
+✅ Keeps update approval and declination separate from WSUS maintenance
 
 ✅ **More modular functions** for better maintenance
 
@@ -57,7 +62,7 @@ This PowerShell script automates the approval and declination of updates in a **
 | `-Port` | Sets the port to use for WSUS (default: `8530`) |
 | `-UseSSL` | Enables SSL for WSUS connection |
 | `-NoSync` | Prevents synchronization before processing updates |
-| `-Reset` | Resets the update list before processing |
+| `-Reset` | Includes previously declined updates in processing; does not delete update metadata |
 | `-DryRun` | Runs in dry-run mode (no actual changes made) |
 | `-DeclineOnly` | Only declines updates, skipping approvals |
 | `-IncludeUpgrades` | Includes "Upgrades" classification in approvals |
