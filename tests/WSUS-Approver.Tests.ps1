@@ -1185,14 +1185,27 @@ namespace Microsoft.UpdateServices.Administration {
             }
 
             function New-TestUpdate {
-                param($Classification, [object[]]$Products = @(), $Infrastructure = $false, [string]$Title)
+                param(
+                    $Classification,
+                    [object[]]$Products = @(),
+                    $Infrastructure = $false,
+                    [string]$Title,
+                    [string]$LegacyName,
+                    [string]$Source = 'MicrosoftUpdate',
+                    [string[]]$Articles = @()
+                )
 
+                $knowledgeBase = New-Object System.Collections.Specialized.StringCollection
+                $knowledgeBase.AddRange($Articles)
                 $update = [pscustomobject]@{
+                    Id = [pscustomobject]@{ UpdateId = [guid]'50000000-0000-0000-0000-000000000009'; RevisionNumber = 201 }
                     Categories = $Products
                     Classification = $Classification
                     IsWsusInfrastructureUpdate = $Infrastructure
                     Title = $Title
-                    LegacyName = $null
+                    LegacyName = $LegacyName
+                    UpdateSource = $Source
+                    KnowledgebaseArticles = $knowledgeBase
                 }
                 $update | Add-Member ScriptMethod GetUpdateCategories { return ,$this.Categories }
                 $update | Add-Member ScriptMethod GetUpdateClassification { return $this.Classification }
@@ -1434,6 +1447,8 @@ namespace Microsoft.UpdateServices.Administration {
                     'Ineligible' { @{ ReleaseTypes = 'Beta'; HostArchitectures = 'X64' } }
                     'Indeterminate' { @{ ReleaseTypes = 'Production' } }
                 }
+                $metadata.UpdateId = $update.Id.UpdateId
+                $metadata.RevisionNumber = $update.Id.RevisionNumber
 
                 $findings = @(Get-UpdatePolicyEligibility -Update $update -Selection $selected -Policy $policy `
                     -VerifiedCategoryMetadata $metadata)
@@ -1457,6 +1472,243 @@ namespace Microsoft.UpdateServices.Administration {
                 $finding.Status | Should -Be 'Indeterminate'
                 $finding.Evidence.Category.Evidence.NameHints.HostArchitectures | Should -Be 'X64'
                 $finding.Reasons | Should -Contain 'Release type is unverified; update names do not establish production or a complete release classification.'
+            }
+
+            Describe 'Catalogue metadata and revision binding' {
+                BeforeAll {
+                    $catalogueSecurity = [pscustomobject]@{ Id = [guid]'0fa1201d-4330-4fa8-8ae9-b877473b6441'; Title = 'Security Updates' }
+                    $catalogueUpdates = [pscustomobject]@{ Id = [guid]'cd5ffd1e-e932-4e3a-bf74-18bf0b1bbd83'; Title = 'Updates' }
+                    $catalogueSelection = New-TestSelection -Categories $product -Classifications @($catalogueSecurity, $catalogueUpdates)
+                }
+
+                It 'infers production and host applicability from a corroborated <ProductName> security release' -TestCases @(
+                    @{ ProductName = 'Windows client'; Title = '2025-02 Cumulative Update for Windows 11 Version 24H2 for x64-based Systems (KB5051987)'; KB = '5051987' },
+                    @{ ProductName = 'Windows Server'; Title = '2025-02 Cumulative Update for Microsoft server operating system, version 22H2 for x64-based Systems (KB5051979)'; KB = '5051979' },
+                    @{ ProductName = 'Windows security-only package'; Title = '2023-01 Security Only Quality Update for Windows Server 2012 for x64-based Systems (KB5022343)'; KB = '5022343' },
+                    @{ ProductName = '.NET Framework for Windows'; Title = '2026-05 Cumulative Update for .NET Framework 3.5 and 4.8.1 for Windows 11, version 25H2 for x64 (KB5087051)'; KB = '5087051' }
+                ) {
+                    param($Title, $KB)
+
+                    $update = New-TestUpdate -Classification $catalogueSecurity -Products $product -Title $Title -Articles $KB
+                    $finding = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64)
+
+                    $finding.Status | Should -Be 'Eligible'
+                    $evidence = $finding.Evidence.Category.Evidence
+                    $evidence.ReleaseTypes | Should -Be 'Production'
+                    $evidence.ReleaseSource | Should -Be 'CatalogueInference'
+                    $evidence.HostSource | Should -Be 'CatalogueInference'
+                    $evidence.Catalogue.KnowledgeBaseArticles | Should -Be $KB
+                    $evidence.Catalogue.UpdateId | Should -Be $update.Id.UpdateId
+                    $evidence.Catalogue.RevisionNumber | Should -Be $update.Id.RevisionNumber
+                }
+
+                It 'accepts corroborated <ProductName> previews only with Preview and a compatible host' -TestCases @(
+                    @{ ProductName = 'Windows Server'; Title = '2025-05 Cumulative Update Preview for Microsoft server operating system version 21H2 for x64-based Systems (KB5061906)'; KB = '5061906' },
+                    @{ ProductName = '.NET Framework'; Title = '2026-01 Cumulative Update Preview for .NET Framework 3.5 and 4.8.1 for Windows 11, version 25H2 for x64 (KB5074828)'; KB = '5074828' }
+                ) {
+                    param($Title, $KB)
+
+                    $update = New-TestUpdate -Classification $catalogueUpdates -Products $product -Title $Title -Articles $KB
+                    $previewPolicy = Get-EffectivePolicy -Categories X64, Preview
+                    $betaPolicy = Get-EffectivePolicy -Categories X64, Beta
+                    $wrongHostPolicy = Get-EffectivePolicy -Categories ARM64, Preview
+
+                    $allowed = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection -Policy $previewPolicy
+                    $denied = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection -Policy $betaPolicy
+                    $wrongHost = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection -Policy $wrongHostPolicy
+
+                    $allowed.Status | Should -Be 'Eligible'
+                    $allowed.Evidence.Category.Evidence.ReleaseTypes | Should -Be 'Preview'
+                    $denied.Status | Should -Be 'Ineligible'
+                    $wrongHost.Status | Should -Not -Be 'Eligible'
+                }
+
+                It 'recognizes the Edge Beta channel but does not equate its x86 edition with an x86 host' {
+                    $update = New-TestUpdate -Classification $catalogueUpdates -Products $product `
+                        -Title 'Microsoft Edge-Beta Channel Version 155 Update for x86 based Editions (Build 155.0.4283.24)'
+                    $policy = Get-EffectivePolicy -Categories X64, Beta
+                    $verifiedHost = @{
+                        UpdateId = $update.Id.UpdateId
+                        RevisionNumber = $update.Id.RevisionNumber
+                        HostArchitectures = @('X86', 'X64')
+                    }
+
+                    $unknownHost = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection -Policy $policy
+                    $supportedHost = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy $policy -VerifiedCategoryMetadata $verifiedHost
+
+                    $unknownHost.Status | Should -Be 'Indeterminate'
+                    $unknownHost.Evidence.Category.Evidence.ReleaseTypes | Should -Be 'Beta'
+                    $supportedHost.Status | Should -Be 'Eligible'
+                    $supportedHost.Evidence.Category.Evidence.HostSource | Should -Be 'Verified'
+                }
+
+                It 'infers the <ProductName> security release without assuming host architecture' -TestCases @(
+                    @{ ProductName = 'Office'; Title = 'Security Update for Microsoft Office 2016 (KB5002887) 32-Bit Edition'; KB = '5002887' },
+                    @{ ProductName = 'Visual C++'; Title = 'Security Update for Microsoft Visual C++ 2005 Service Pack 1 Redistributable Package (KB2538242)'; KB = '2538242' }
+                ) {
+                    param($Title, $KB)
+
+                    $update = New-TestUpdate -Classification $catalogueSecurity -Products $product -Title $Title -Articles $KB
+                    $finding = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64)
+
+                    $finding.Status | Should -Be 'Indeterminate'
+                    $finding.Evidence.Category.Evidence.ReleaseTypes | Should -Be 'Production'
+                    $finding.Evidence.Category.Evidence.HostSource | Should -Be 'Unresolved'
+                }
+
+                It 'preserves insufficient or contradictory catalogue evidence: <Case>' -TestCases @(
+                    @{ Case = 'KB mismatch'; Source = 'MicrosoftUpdate'; Articles = @('5051988') },
+                    @{ Case = 'KB absent'; Source = 'MicrosoftUpdate'; Articles = @() },
+                    @{ Case = 'unknown classification for this release'; Source = 'MicrosoftUpdate'; Articles = @('5051987'); OtherClassification = $true },
+                    @{ Case = 'unlabeled Windows Server cumulative update'; Source = 'MicrosoftUpdate'; Articles = @('5136487'); OtherClassification = $true; Title = '2026-11 Cumulative Update for Microsoft server operating system version 21H2 for x64-based Systems (KB5136487)' },
+                    @{ Case = 'non-Microsoft source'; Source = 'Other'; Articles = @('5051987') },
+                    @{ Case = 'conflicting legacy release label'; Source = 'MicrosoftUpdate'; Articles = @('5051987'); Legacy = 'Update (Beta)' }
+                ) {
+                    param($Source, $Articles, $OtherClassification, $Legacy, $Title)
+
+                    if (-not $Title) {
+                        $Title = '2025-02 Cumulative Update for Windows 11 Version 24H2 for x64-based Systems (KB5051987)'
+                    }
+                    $classification = if ($OtherClassification) { $catalogueUpdates } else { $catalogueSecurity }
+                    $update = New-TestUpdate -Classification $classification -Products $product -Source $Source -Articles $Articles `
+                        -Title $Title -LegacyName $Legacy
+                    $finding = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64, Beta)
+
+                    $finding.Status | Should -Be 'Indeterminate'
+                }
+
+                It 'does not infer host applicability from a <Case> architecture label even with a verified release' -TestCases @(
+                    @{ Case = 'missing'; Title = 'Windows Malicious Software Removal Tool - v5.145 (KB890830)'; KB = '890830' },
+                    @{ Case = 'bundled'; Title = 'Cumulative Update for Windows 11 Version 24H2 for x64 and ARM64-based Systems (KB5051987)'; KB = '5051987' }
+                ) {
+                    param($Title, $KB)
+
+                    $update = New-TestUpdate -Classification $catalogueUpdates -Products $product -Title $Title -Articles $KB
+                    $verified = @{
+                        UpdateId = $update.Id.UpdateId
+                        RevisionNumber = $update.Id.RevisionNumber
+                        ReleaseTypes = 'Production'
+                    }
+                    $finding = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64) -VerifiedCategoryMetadata $verified
+
+                    $finding.Status | Should -Be 'Indeterminate'
+                    $finding.Evidence.Category.Evidence.ReleaseSource | Should -Be 'Verified'
+                    $finding.Evidence.Category.Evidence.HostSource | Should -Be 'Unresolved'
+                }
+
+                It 'does not accept a host hint when the update evidence is <Case>' -TestCases @(
+                    @{ Case = 'legacy-only'; Source = 'MicrosoftUpdate'; UseLegacy = $true; Articles = @('5051987') },
+                    @{ Case = 'non-Microsoft'; Source = 'Other'; Articles = @('5051987') },
+                    @{ Case = 'missing KB metadata'; Source = 'MicrosoftUpdate'; Articles = @() },
+                    @{ Case = 'conflicting KB metadata'; Source = 'MicrosoftUpdate'; Articles = @('5051988') }
+                ) {
+                    param($Source, $UseLegacy, $Articles)
+
+                    $name = '2025-02 Cumulative Update for Windows 11 Version 24H2 for x64-based Systems (KB5051987)'
+                    $current = if (-not $UseLegacy) { $name }
+                    $legacy = if ($UseLegacy) { $name }
+                    $update = New-TestUpdate -Classification $catalogueSecurity -Products $product -Articles $Articles `
+                        -Title $current -LegacyName $legacy -Source $Source
+                    $verified = @{
+                        UpdateId = $update.Id.UpdateId
+                        RevisionNumber = $update.Id.RevisionNumber
+                        ReleaseTypes = 'Production'
+                    }
+                    $finding = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64) -VerifiedCategoryMetadata $verified
+
+                    $finding.Status | Should -Be 'Indeterminate'
+                    $finding.Evidence.Category.Evidence.NameHints.HostArchitectures | Should -Be 'X64'
+                    $finding.Evidence.Category.Evidence.HostSource | Should -Be 'Unresolved'
+                }
+
+                It 'skips category reads when subscription metadata reports a missing WSUS object' {
+                    Mock Get-WsusUpdateCategoryMetadata { throw 'This update should not have further metadata reads' }
+                    $failure = [Microsoft.UpdateServices.Administration.WsusObjectNotFoundException]::new('Fixture revision disappeared')
+                    $update = New-TestFailingUpdate -Read 'classification' -Failure $failure
+                    $finding = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64)
+
+                    $finding.Status | Should -Be 'Indeterminate'
+                    $finding.Evidence.Subscription.Evidence.MissingObject.Message | Should -Be $failure.Message
+                    $finding.Evidence.Category.Reasons | Should -Contain 'Category reads were skipped because a WSUS object was missing.'
+                }
+
+                It 'accepts exact revision evidence for verified <Case> applicability' -TestCases @(
+                    @{ Case = 'neutral'; Hosts = @('Neutral') },
+                    @{ Case = 'multi-host'; Hosts = @('X64', 'ARM64') }
+                ) {
+                    param($Hosts)
+
+                    $update = New-TestUpdate -Classification $catalogueSecurity -Products $product `
+                        -Title 'Security Update for Microsoft Office 2016 (KB5002887) 32-Bit Edition' -Articles '5002887'
+                    $verified = @{
+                        UpdateId = $update.Id.UpdateId
+                        RevisionNumber = $update.Id.RevisionNumber
+                        HostArchitectures = $Hosts
+                    }
+                    $finding = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64) -VerifiedCategoryMetadata $verified
+
+                    $finding.Status | Should -Be 'Eligible'
+                    $finding.Evidence.Category.Evidence.HostSource | Should -Be 'Verified'
+                }
+
+                It 'rejects supplied category facts with <Case> update identity' -TestCases @(
+                    @{ Case = 'missing WSUS identity'; Target = 'WSUS'; Id = $null; Revision = 201; Reason = '*WSUS update GUID or concrete revision is unavailable*' },
+                    @{ Case = 'zero WSUS revision'; Target = 'WSUS'; Id = '50000000-0000-0000-0000-000000000009'; Revision = 0; Reason = '*WSUS update GUID or concrete revision is unavailable*' },
+                    @{ Case = 'missing external GUID'; Target = 'External'; Id = $null; Revision = 201; Reason = '*has no valid update GUID and concrete revision*' },
+                    @{ Case = 'missing external revision'; Target = 'External'; Id = '50000000-0000-0000-0000-000000000009'; Revision = $null; Reason = '*has no valid update GUID and concrete revision*' },
+                    @{ Case = 'mismatched external GUID'; Target = 'External'; Id = '50000000-0000-0000-0000-000000000011'; Revision = 201; Reason = '*does not match the WSUS update GUID and revision*' },
+                    @{ Case = 'stale external revision'; Target = 'External'; Id = '50000000-0000-0000-0000-000000000009'; Revision = 200; Reason = '*does not match the WSUS update GUID and revision*' }
+                ) {
+                    param($Target, $Id, $Revision, $Reason)
+
+                    $update = New-TestUpdate -Classification $catalogueSecurity -Products $product `
+                        -Title 'Security Update for Microsoft Office 2016 (KB5002887) 32-Bit Edition' -Articles '5002887'
+                    $verified = @{
+                        UpdateId = $update.Id.UpdateId
+                        RevisionNumber = $update.Id.RevisionNumber
+                        ReleaseTypes = 'Production'
+                        HostArchitectures = 'Neutral'
+                    }
+                    $changedId = if ($Id) { [guid]$Id }
+                    if ($Target -eq 'WSUS') {
+                        $update.Id.UpdateId = $changedId
+                        $update.Id.RevisionNumber = $Revision
+                    }
+                    else {
+                        $verified.UpdateId = $changedId
+                        $verified.RevisionNumber = $Revision
+                    }
+                    $finding = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64) -VerifiedCategoryMetadata $verified
+
+                    $finding.Status | Should -Be 'Indeterminate'
+                    ($finding.Reasons -join ' ') | Should -BeLike $Reason
+                    $finding.Evidence.Category.Evidence.HostArchitectures | Should -BeNullOrEmpty
+                }
+
+                It 'preserves a conflict between catalogue release inference and facts for the exact revision' {
+                    $update = New-TestUpdate -Classification $catalogueSecurity -Products $product -Articles '5051987' `
+                        -Title '2025-02 Cumulative Update for Windows 11 Version 24H2 for x64-based Systems (KB5051987)'
+                    $verified = @{
+                        UpdateId = $update.Id.UpdateId
+                        RevisionNumber = $update.Id.RevisionNumber
+                        ReleaseTypes = 'Beta'
+                        HostArchitectures = 'X64'
+                    }
+                    $finding = Get-UpdatePolicyEligibility -Update $update -Selection $catalogueSelection `
+                        -Policy (Get-EffectivePolicy -Categories X64, Beta) -VerifiedCategoryMetadata $verified
+
+                    $finding.Status | Should -Be 'Indeterminate'
+                    $finding.Reasons | Should -Contain 'Catalogue release inference conflicts with the verified release types.'
+                }
             }
         }
     }
@@ -1769,7 +2021,7 @@ Describe 'Category eligibility' {
             -VerifiedMetadata @{ ReleaseTypes = 'Production'; HostArchitectures = 'X86' }
 
         $finding.Status | Should -Be 'Indeterminate'
-        $finding.Reasons | Should -Contain 'A release-type name hint conflicts with the verified release types.'
+        $finding.Reasons | Should -Contain 'A release-type name hint conflicts with the release evidence.'
         $finding.Reasons | Should -Contain 'Release evidence indicates Preview, but Preview permission is not allowed.'
         $finding.Reasons | Should -Contain 'A host architecture name hint conflicts with the verified host applicability.'
         $finding.Reasons | Should -Contain 'No verified supported host architecture is allowed.'

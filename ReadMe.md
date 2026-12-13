@@ -245,24 +245,55 @@ The documented WSUS
 [`IUpdate`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752700(v=vs.85))
 and [`IInstallableItem`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/aa354298(v=vs.85))
 interfaces don't provide universal release-type or supported-host fields.
-The internal evaluator accepts independently verified facts for the **same
-update revision**: a complete `ReleaseTypes` set (`Production`, `Preview`,
-and/or `Beta`, with `Production` exclusive), and complete `HostArchitectures`
-(`X64`, `X86`, `ARM64`, `IA64`, or `Neutral` alone). `PackageArchitectures`
-can explain the result but does not affect the host check. These are evaluator
-inputs, not WSUS properties or command parameters. Resolving these facts for
-the live catalogue is not part of this intermediate implementation.
+The internal reader uses the original `UpdateSource`, classification GUID
+already read for subscription matching, `KnowledgebaseArticles`, `Title`,
+`LegacyName`, and [`IUpdate.Id`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752950(v=vs.85)).
+It uses those facts to make bounded inferences for Microsoft's own update
+entries. It does not query the web or WSUS database during evaluation.
 
-WSUS `Title` and `LegacyName` are fallbacks for explicit labels. For example,
-`Cumulative Update Preview for ...` provides a Preview hint, and a recognized
-Windows update title ending in `for x64-based Systems (KB...)` names a host,
-unlike an arbitrary phrase or a bare `x86` or `64`.
-An unambiguous matching host hint can satisfy the host check when the release
-type is independently verified. A nonmatching host hint alone does not prove
-exclusion, and release hints do not prove a complete release classification.
-Missing or conflicting evidence results in `Indeterminate`; missing markers
-never imply production or neutrality. Localized or unfamiliar names might
-not match the fallback and must not be assumed eligible on that basis.
+| Microsoft Update catalogue form | Conservative inference |
+| --- | --- |
+| Recognized Windows client, Windows Server or OS-specific .NET Framework security servicing title, Security Updates GUID, and matching KB article | Production; a recognized current title can establish a matching host. |
+| Recognized Windows or .NET Framework `Cumulative Update Preview` title, Updates or Update Rollups GUID, and matching KB article | Preview; still requires an allowed host. |
+| Recognized Microsoft Edge Beta Channel title and Updates GUID | Beta; the edition is not a host architecture. |
+| Recognized Office or Visual C++ redistributable security title, Security Updates GUID, and matching KB article | Production; Office `32-Bit Edition` and redistributable binary labels do not establish host support. |
+| Missing, conflicting, unsupported or localized evidence with no corroboration | Indeterminate; missing markers or `n/a` do not imply production, neutrality, or support for multiple hosts. |
+
+See Microsoft's [classification GUIDs](https://learn.microsoft.com/en-us/powershell/module/updateservices/get-wsusclassification)
+and [Windows release cycle](https://learn.microsoft.com/en-us/windows/deployment/update/release-cycle),
+and representative catalogue entries for [Windows KB5051987](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5051987),
+[Server security KB5051979](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5051979),
+[Server preview KB5061906](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5061906),
+[.NET Framework preview KB5074828](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5074828),
+[Edge Beta](https://www.catalog.update.microsoft.com/Search.aspx?q=155.0.4283.24),
+[Office KB5002887](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5002887),
+and [Visual C++ KB2538242](https://www.catalog.update.microsoft.com/Search.aspx?q=KB2538242).
+An unlabeled cumulative title in the generic `Updates` classification, such
+as [Server KB5136487](https://www.catalog.update.microsoft.com/Search.aspx?q=KB5136487),
+does not by itself establish a production release.
+Inferring a host requires a recognized current Microsoft Update title and
+matching KB metadata, even when the release type is independently verified.
+`LegacyName` can corroborate or contradict a hint, but cannot establish host
+applicability alone. A nonmatching host title cannot prove exclusion. Name
+evidence is not a client applicability check.
+
+Optional independently verified facts must identify the exact update by
+`UpdateId` (non-empty GUID) and `RevisionNumber` (positive integer). Missing,
+different or stale identities produce `Indeterminate`; the supplied facts
+are not used. A caller may supply a complete `ReleaseTypes` set (`Production`
+alone, or `Preview` and/or `Beta`) and/or complete `HostArchitectures`
+(`X64`, `X86`, `ARM64`, `IA64`, or `Neutral` alone). `PackageArchitectures`
+is diagnostic only. The finding distinguishes `Verified`, `CatalogueInference`,
+and `Unresolved` sources. Disagreement with catalogue evidence is preserved
+for review, not silently overridden. Matching the revision does not assert
+that it is current or that any client needs it.
+
+This covers common servicing entries, not the entire catalogue. The supported
+API cannot reliably extract general release-channel or package applicability
+facts for ambiguous entries, including many application, neutral-looking and
+mixed packages. Wider coverage would require reviewed revision-keyed
+publisher or offline catalogue evidence, or a separately qualified source of
+supported applicability rules. Neither is required or enabled here.
 
 The shared combined evaluator returns `Eligible` only if both subscription
 and category checks pass. It retains reasons and evidence from both checks,
