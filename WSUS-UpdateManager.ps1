@@ -116,7 +116,7 @@
     A summary reports evaluated and preserved updates and mutation outcomes.
     PowerShell parameter-binding errors occur before the script body and are not logged or
     assigned the script's standardized exit codes.
-    Repository: https://github.com/dpo007/WSUS-Approver
+    Repository: https://github.com/dpo007/WSUS-UpdateManager
     Formerly WSUS-Approver; review migration instructions before deployment.
 
 
@@ -923,13 +923,13 @@ function Get-ApprovalTarget {
     if ($null -eq $groups) {
         throw (New-ExitCodeException -ExitCode 20 -Message 'WSUS did not return the approval groups.')
     }
-    $matches = @($groups | Where-Object { $_.Name -ieq $Name.Trim() })
-    if ($matches.Count -ne 1 -or $matches[0].Id -isnot [guid] -or $matches[0].Id -eq [guid]::Empty) {
+    $matchingGroups = @($groups | Where-Object { $_.Name -ieq $Name.Trim() })
+    if ($matchingGroups.Count -ne 1 -or $matchingGroups[0].Id -isnot [guid] -or $matchingGroups[0].Id -eq [guid]::Empty) {
         throw (New-ExitCodeException -ExitCode 20 -Message (
             'ApprovalGroup "{0}" is missing, ambiguous or has an invalid identity.' -f $Name
         ))
     }
-    return $matches[0]
+    return $matchingGroups[0]
 }
 
 function Get-UpdateApprovalSafety {
