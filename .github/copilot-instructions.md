@@ -14,7 +14,7 @@ WSUS-UpdateManager is a lightweight PowerShell administrative automation script,
 - Automate synchronization, administrative filtering and optional approval preferences. Leave client applicability, deployment, reporting, supersedence retirement and maintenance to WSUS.
 - Prefer straightforward predicates, documented API properties and conventional PowerShell control flow.
 - Distinguish a detected policy exclusion, no detected exclusion and material uncertainty. No detected exclusion does not prove client applicability or authorize a write.
-- Preserve genuinely uncertain updates, existing administrative approvals and reported client need rather than building elaborate systems to resolve every conceivable ambiguity.
+- Preserve genuinely uncertain updates, existing administrative approvals and reported client need rather than building elaborate systems to resolve every conceivable ambiguity. The only approved exception to existing installation approval preservation is the explicit, narrowly scoped RetireDeselectedProducts option; retain its approval, lifecycle, bundle and client-status safeguards.
 - Do not introduce dependency graphs, external metadata frameworks, persistent state databases, generalized policy engines or speculative abstractions without explicit owner authorization.
 - Do not expand issue scope merely to accommodate hypothetical future requirements.
 - Add proportionate safeguards addressing realistic operational risks. Never permanently delete update metadata or perform server maintenance.
@@ -23,4 +23,4 @@ WSUS-UpdateManager is a lightweight PowerShell administrative automation script,
 
 When a proposed implementation becomes substantially more complex than the problem it solves, identify the concern and propose a simpler alternative before proceeding.
 
-The owner-approved scope reconciliation is tracked in #20. Do not merge the abandoned lifecycle implementation in PR #19. Previously declined update restoration is deferred beyond 2.0 (#9). Do not deploy intermediate 2.0 implementations.
+The owner-approved scope reconciliation is tracked in #20. Do not merge the abandoned lifecycle implementation in PR #19. Previously declined update restoration is deferred beyond 2.0 (#9). Issue #11 completed read-only operational acceptance; live writes and production deployment require separate owner authorization. Preserve the accepted runtime behavior during rebranding and release preparation.
