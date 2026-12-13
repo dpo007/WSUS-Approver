@@ -135,9 +135,28 @@ function Get-WsusServer {
         }
         return [pscustomobject]@{ Id = $id; Result = $result; Error = 'TestError'; ErrorText = 'Test synchronization detail' }
     }
+    $script:testSubscription | Add-Member -MemberType ScriptMethod -Name GetUpdateCategories -Value {
+        Write-TestOperation 'selectedCategories'
+        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'categoryReadFailure') {
+            throw [System.Exception]::new('Test selected category read failure')
+        }
+        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'nullSelections') {
+            return $null
+        }
+        # The documented API returns a collection, including when empty.
+        return ,@()
+    }
+    $script:testSubscription | Add-Member -MemberType ScriptMethod -Name GetUpdateClassifications -Value {
+        Write-TestOperation 'selectedClassifications'
+        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'classificationPermissionFailure') {
+            throw [System.UnauthorizedAccessException]::new('Test classification access denied')
+        }
+        return ,@()
+    }
 
     $server = New-Object PSObject
     $server | Add-Member -MemberType ScriptMethod -Name GetSubscription -Value {
+        Write-TestOperation 'subscription'
         if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'readPermissionFailure') {
             throw [System.UnauthorizedAccessException]::new('Test WSUS subscription-read permission denied')
         }
@@ -679,6 +698,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $result.Output | Should -Match 'Synchronization completed successfully'
             $result.Output | Should -Not -Match 'Are you sure'
             $result.Output | Should -Match 'policy declination=enabled but unavailable'
+            ($result.Operations -join ',') | Should -Be 'subscription,status,history,status,start,status,history,subscription,selectedCategories,selectedClassifications'
         }
 
         It 'supports native WhatIf, reports the existing-catalogue limitation, and never starts synchronization' {
@@ -885,6 +905,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $result.Output | Should -Match 'Test synchronization detail'
             $result.Output | Should -Match 'Failed synchronization operation'
             $result.Operations | Should -Not -Contain 'GetUpdates'
+            $result.Operations | Should -Not -Contain 'selectedCategories'
         }
 
         It 'returns code 41 on timeout without update processing' {
@@ -1097,10 +1118,28 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             -Scenario 'success' -ModulePath $script:fixtureModuleRoot
 
         $result.ExitCode | Should -Be 50
+        $result.Output | Should -Match 'Read subscription selections: 0 product categories and 0 classifications'
         $result.Output | Should -Match 'Policy-based update processing and policy simulation are not implemented'
         $result.Operations | Should -Not -Contain 'GetUpdates'
         $result.Operations | Should -Not -Contain 'start'
         $result.Operations | Should -Not -Contain 'history'
+    }
+
+    It 'reports subscription metadata problem <Scenario> without processing updates' -TestCases @(
+        @{ Scenario = 'categoryReadFailure'; Code = 50; Message = 'Test selected category read failure' },
+        @{ Scenario = 'classificationPermissionFailure'; Code = 31; Message = 'Test classification access denied' },
+        @{ Scenario = 'nullSelections'; Code = 50; Message = 'did not return both subscription selection collections' }
+    ) {
+        param($Scenario, $Code, $Message)
+
+        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            -Scenario $Scenario -ModulePath $script:fixtureModuleRoot
+
+        $result.ExitCode | Should -Be $Code
+        $result.Output | Should -Match $Message
+        $result.Output | Should -Not -Match 'Read subscription selections:'
+        $result.Operations | Should -Not -Contain 'GetUpdates'
+        $result.Operations | Should -Not -Contain 'start'
     }
 
     It 'returns exactly one integer even when synchronization returns an object' {
@@ -1110,6 +1149,262 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         $result.ExitCode | Should -Be 50
         $result.Output | Should -Match 'Proposed operation: Start WSUS synchronization'
         $result.Output | Should -Not -Match 'Unexpected success stream'
+    }
+
+    Describe 'Subscription eligibility' {
+        BeforeAll {
+            if (-not ('Microsoft.UpdateServices.Administration.WsusObjectNotFoundException' -as [type])) {
+                # Exercise the documented exception type without requiring the WSUS assembly.
+                Add-Type -TypeDefinition @'
+namespace Microsoft.UpdateServices.Administration {
+    public class WsusObjectNotFoundException : System.Exception {
+        public WsusObjectNotFoundException(string message) : base(message) { }
+        public WsusObjectNotFoundException(string message, System.Exception cause) : base(message, cause) { }
+    }
+}
+'@
+            }
+
+            function New-TestCategory {
+                param([guid]$Id, [string]$Type = 'Product', [string]$Title = 'Shared title', $Parent)
+
+                $category = [pscustomobject]@{ Id = $Id; Type = $Type; Title = $Title; Parent = $Parent }
+                $category | Add-Member ScriptMethod GetParentUpdateCategory { return $this.Parent }
+                return $category
+            }
+
+            function New-TestSelection {
+                param([object[]]$Categories = @(), [object[]]$Classifications = @())
+
+                $subscription = [pscustomobject]@{ Categories = $Categories; Classifications = $Classifications }
+                $subscription | Add-Member ScriptMethod GetUpdateCategories { return ,$this.Categories }
+                $subscription | Add-Member ScriptMethod GetUpdateClassifications { return ,$this.Classifications }
+                $server = [pscustomobject]@{ Subscription = $subscription }
+                $server | Add-Member ScriptMethod GetSubscription { return $this.Subscription }
+                return Get-WsusSubscriptionSelection -Wsus $server
+            }
+
+            function New-TestUpdate {
+                param($Classification, [object[]]$Products = @(), $Infrastructure = $false)
+
+                $update = [pscustomobject]@{
+                    Categories = $Products
+                    Classification = $Classification
+                    IsWsusInfrastructureUpdate = $Infrastructure
+                }
+                $update | Add-Member ScriptMethod GetUpdateCategories { return ,$this.Categories }
+                $update | Add-Member ScriptMethod GetUpdateClassification { return $this.Classification }
+                return $update
+            }
+
+            function Get-TestSubscriptionFinding {
+                param($Selection, $Classification, [object[]]$Products = @(), $Infrastructure = $false)
+
+                $update = New-TestUpdate -Classification $Classification -Products $Products -Infrastructure $Infrastructure
+                $metadata = Get-WsusUpdateSubscriptionMetadata -Update $update -Selection $Selection
+                return Get-SubscriptionEligibility -Selection $Selection -Metadata $metadata
+            }
+
+            function New-TestFailingUpdate {
+                param([string]$Read, [System.Exception]$Failure)
+
+                $category = New-TestCategory -Id $product.Id -Parent $family
+                $update = New-TestUpdate -Classification $security -Products $category
+                if ($Read -eq 'classification') {
+                    $update | Add-Member NoteProperty ReadError $Failure
+                    $update | Add-Member ScriptMethod GetUpdateClassification { throw $this.ReadError } -Force
+                }
+                elseif ($Read -eq 'product associations') {
+                    $update | Add-Member NoteProperty ReadError $Failure
+                    $update | Add-Member ScriptMethod GetUpdateCategories { throw $this.ReadError } -Force
+                }
+                else {
+                    $category | Add-Member NoteProperty ReadError $Failure
+                    $category | Add-Member ScriptMethod GetParentUpdateCategory { throw $this.ReadError } -Force
+                }
+
+                return $update
+            }
+
+            $company = New-TestCategory -Id '50000000-0000-0000-0000-000000000001' -Type Company
+            $family = New-TestCategory -Id '50000000-0000-0000-0000-000000000002' -Type ProductFamily -Parent $company
+            $otherFamily = New-TestCategory -Id '50000000-0000-0000-0000-000000000003' -Type ProductFamily -Parent $company
+            $product = New-TestCategory -Id '50000000-0000-0000-0000-000000000004' -Parent $family
+            $otherProduct = New-TestCategory -Id '50000000-0000-0000-0000-000000000005' -Parent $otherFamily
+            $thirdProduct = New-TestCategory -Id '50000000-0000-0000-0000-000000000006' -Parent $otherFamily
+            $security = [pscustomobject]@{ Id = [guid]'50000000-0000-0000-0000-000000000007'; Title = 'Security Updates' }
+            $otherClassification = [pscustomobject]@{ Id = [guid]'50000000-0000-0000-0000-000000000008'; Title = 'Security Updates' }
+            $selected = New-TestSelection -Categories $product -Classifications $security
+        }
+
+        It 'requires both selections (product selected=<ProductSelected>, classification selected=<ClassSelected>)' -TestCases @(
+            @{ ProductSelected = $true; ClassSelected = $true; Status = 'Eligible' },
+            @{ ProductSelected = $true; ClassSelected = $false; Status = 'Ineligible' },
+            @{ ProductSelected = $false; ClassSelected = $true; Status = 'Ineligible' },
+            @{ ProductSelected = $false; ClassSelected = $false; Status = 'Ineligible' }
+        ) {
+            param($ProductSelected, $ClassSelected, $Status)
+
+            $associated = if ($ProductSelected) { $product } else { $otherProduct }
+            $classification = if ($ClassSelected) { $security } else { $otherClassification }
+            $finding = Get-TestSubscriptionFinding -Selection $selected -Classification $classification -Products $associated
+
+            $finding.Status | Should -Be $Status
+            $finding.Evidence.ClassificationId | Should -Be $classification.Id
+            $finding.Evidence.MatchedCategoryIds.Count | Should -Be ([int]$ProductSelected)
+        }
+
+        It 'matches a shared update if at least one associated product is selected' {
+            $finding = Get-TestSubscriptionFinding -Selection $selected -Classification $security -Products @($otherProduct, $product)
+
+            $finding.Status | Should -Be 'Eligible'
+            $finding.Evidence.MatchedCategoryIds | Should -Be $product.Id
+            $finding.Evidence.ProductPaths.Count | Should -Be 2
+        }
+
+        It 'excludes a historical shared update when neither associated product is still selected' {
+            $finding = Get-TestSubscriptionFinding -Selection $selected -Classification $security -Products @($otherProduct, $thirdProduct)
+
+            $finding.Status | Should -Be 'Ineligible'
+            $finding.Reasons | Should -Contain 'No selected product match was established.'
+        }
+
+        It 'matches legitimate descendants but not a different family with the same title' {
+            $selection = New-TestSelection -Categories $family -Classifications $security
+
+            $matched = Get-TestSubscriptionFinding -Selection $selection -Classification $security -Products $product
+            $matched.Status | Should -Be 'Eligible'
+            $matched.Evidence.MatchedCategoryIds | Should -Be $family.Id
+            (Get-TestSubscriptionFinding -Selection $selection -Classification $security -Products $otherProduct).Status |
+                Should -Be 'Ineligible'
+        }
+
+        It 'matches a selected company through its product family' {
+            $selection = New-TestSelection -Categories $company -Classifications $security
+            $finding = Get-TestSubscriptionFinding -Selection $selection -Classification $security -Products $product
+
+            $finding.Status | Should -Be 'Eligible'
+            $finding.Evidence.MatchedCategoryIds | Should -Be $company.Id
+        }
+
+        It 'preserves conflicting ancestors for the same product identity even with a known classification mismatch' {
+            $selection = New-TestSelection -Categories $family -Classifications $security
+            $conflicting = New-TestCategory -Id $product.Id -Parent $otherFamily
+            $finding = Get-TestSubscriptionFinding -Selection $selection -Classification $otherClassification `
+                -Products @($product, $conflicting)
+
+            $finding.Status | Should -Be 'Indeterminate'
+            $finding.Reasons | Should -Contain 'Classification is not selected.'
+            $finding.Reasons | Should -Contain ('Product hierarchy conflicts for category {0}.' -f $product.Id)
+        }
+
+        It 'preserves an association lacking required ancestry alongside a known product match' {
+            $selection = New-TestSelection -Categories $family -Classifications $security
+            $orphan = New-TestCategory -Id $otherProduct.Id
+            $finding = Get-TestSubscriptionFinding -Selection $selection -Classification $security -Products @($product, $orphan)
+
+            $finding.Status | Should -Be 'Indeterminate'
+            $finding.Evidence.MatchedCategoryIds | Should -Be $family.Id
+            $finding.Reasons | Should -Contain 'A product association has missing or contradictory category identity or ancestry.'
+        }
+
+        It 'does not mistake a product with the selected family GUID for a family match' {
+            $selection = New-TestSelection -Categories $family -Classifications $security
+            $contradiction = New-TestCategory -Id $family.Id -Parent $family
+
+            (Get-TestSubscriptionFinding -Selection $selection -Classification $security -Products $contradiction).Status |
+                Should -Be 'Indeterminate'
+        }
+
+        It 'distinguishes a verified empty selection from unavailable associations' {
+            $emptySelection = New-TestSelection
+            $finding = Get-TestSubscriptionFinding -Selection $emptySelection -Classification $security -Products $product
+            $finding.Status | Should -Be 'Ineligible'
+
+            $noProducts = Get-TestSubscriptionFinding -Selection $emptySelection -Classification $security
+            $noProducts.Status | Should -Be 'Indeterminate'
+            $noProducts.Reasons | Should -Contain 'No product associations were resolved.'
+        }
+
+        It 'preserves missing or unresolved classification and product identities' {
+            $productWithoutId = New-TestCategory -Id ([guid]::Empty)
+            $finding = Get-TestSubscriptionFinding -Selection $selected -Classification $null -Products $productWithoutId
+
+            $finding.Status | Should -Be 'Indeterminate'
+            $finding.Reasons | Should -Contain 'Classification identity is missing or unresolved.'
+            $finding.Reasons | Should -Contain 'A product association has missing or contradictory category identity or ancestry.'
+            $finding.Evidence.MissingObject | Should -BeNullOrEmpty
+        }
+
+        It 'preserves a confirmed missing object while reading <Read>' -TestCases @(
+            @{ Read = 'classification' },
+            @{ Read = 'product associations' },
+            @{ Read = 'product category ancestry' }
+        ) {
+            param($Read)
+
+            $failure = [Microsoft.UpdateServices.Administration.WsusObjectNotFoundException]::new('Fixture object no longer exists')
+            $selection = New-TestSelection -Categories $family -Classifications $security
+            $update = New-TestFailingUpdate -Read $Read -Failure $failure
+            $metadata = Get-WsusUpdateSubscriptionMetadata -Update $update -Selection $selection
+            $finding = Get-SubscriptionEligibility -Selection $selection -Metadata $metadata
+
+            $finding.Status | Should -Be 'Indeterminate'
+            $finding.Reasons | Should -Contain ('A WSUS object was not found while reading {0}; preserve for review.' -f $Read)
+            $finding.Evidence.MissingObject.Read | Should -Be $Read
+            $finding.Evidence.MissingObject.Message | Should -Be $failure.Message
+        }
+
+        It 'propagates systemic or unrelated failures while reading <Read>' -TestCases @(
+            @{ Read = 'classification'; Kind = 'permission' },
+            @{ Read = 'product associations'; Kind = 'transport' },
+            @{ Read = 'product category ancestry'; Kind = 'unrelated' },
+            @{ Read = 'product category ancestry'; Kind = 'wrapped transport' }
+        ) {
+            param($Read, $Kind)
+
+            $failure = switch ($Kind) {
+                'permission' { [UnauthorizedAccessException]::new('Fixture access denied') }
+                'transport' { [System.Net.WebException]::new('Fixture connection failed') }
+                'unrelated' { [InvalidOperationException]::new('Object not found is only message text') }
+                'wrapped transport' {
+                    [Microsoft.UpdateServices.Administration.WsusObjectNotFoundException]::new(
+                        'Fixture misleading outer exception', [System.Net.WebException]::new('Fixture connection failed')
+                    )
+                }
+            }
+            $selection = New-TestSelection -Categories $family -Classifications $security
+            $update = New-TestFailingUpdate -Read $Read -Failure $failure
+            $caught = try {
+                Get-WsusUpdateSubscriptionMetadata -Update $update -Selection $selection
+            }
+            catch {
+                $_
+            }
+
+            [object]::ReferenceEquals($caught.Exception.GetBaseException(), $failure.GetBaseException()) | Should -BeTrue
+        }
+
+        It 'does not silently discard an invalid entry in a subscription selection' {
+            $category = New-TestCategory -Id ([guid]::Empty)
+            { New-TestSelection -Categories $category -Classifications $security } | Should -Throw '*invalid selected product category*'
+        }
+
+        It 'preserves infrastructure status <Case> rather than granting an exception' -TestCases @(
+            @{ Case = 'confirmed'; Infrastructure = $true; Reason = 'WSUS infrastructure update; preserve for review.' },
+            @{ Case = 'unknown'; Infrastructure = $null; Reason = 'WSUS infrastructure status is unknown; preserve for review.' },
+            @{ Case = 'unexpectedly string-valued'; Infrastructure = 'False'; Reason = 'WSUS infrastructure status is unknown; preserve for review.' }
+        ) {
+            param($Case, $Infrastructure, $Reason)
+
+            $finding = @(Get-TestSubscriptionFinding -Selection $selected -Classification $security `
+                -Products $product -Infrastructure $Infrastructure)
+
+            $finding.Count | Should -Be 1
+            $finding[0].Status | Should -Be 'Indeterminate'
+            $finding[0].Reasons | Should -Contain $Reason
+            $finding[0].Reasons | Should -Contain 'Classification is selected.'
+        }
     }
 
     It 'retains code 51 and one integer for a simulated partial permission failure' {

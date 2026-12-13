@@ -5,11 +5,13 @@
 WSUS-Approver is being redesigned as WSUS-UpdateManager 2.0. **Do not deploy
 this intermediate version to production.** It validates the new policy
 configuration, can synchronize WSUS, and uses native PowerShell
-`ShouldProcess` authorization for that synchronization. It does not yet
-evaluate or change updates, and update-policy simulation is not implemented.
+`ShouldProcess` authorization for that synchronization. It reads the current subscription but
+does not enumerate or change updates, and update-policy simulation is not
+implemented. An internal subscription evaluator is available for future policy
+processing and is tested with isolated fixtures.
 Policy-based declination is intended to be the default in the final workflow;
-it is currently blocked because subscription, category, language and
-lifecycle safeguards are incomplete. A run that reaches this gate returns
+it is currently blocked because category, language and lifecycle safeguards
+are incomplete. A run that reaches this gate returns
 **exit code 50**, not success. Automatic approval, upgrade approval and
 reevaluation are also unavailable; requesting them fails before synchronization.
 
@@ -170,6 +172,54 @@ conservative identity check may reject a sync when WSUS does not expose a
 distinguishable record. API exceptions are retained in diagnostics. No update
 changes occur after any synchronization outcome in this intermediate version.
 
+## Subscription matching
+
+After preflight and successful synchronization handling (including a skipped
+start), the script obtains a fresh subscription and reads its selected
+categories and classifications once. An empty collection means nothing is
+selected; a missing or malformed collection is a processing failure (code 50),
+and a verifiable permission failure returns code 31. These reads do not change
+the subscription or inspect the update catalogue.
+
+The internal evaluator requires **both** a selected classification and at
+least one associated product selected directly or through its product family
+or company. It compares WSUS GUIDs, not localized display titles. Shared
+updates may match through any associated product. Updates still in the
+catalogue after their products or classifications were removed do not qualify
+solely because they were synchronized in the past.
+
+Missing category or classification identities, unresolved ancestry and
+contradictory metadata require review. The documented
+[`IsWsusInfrastructureUpdate`](https://learn.microsoft.com/en-us/previous-versions/ms823034(v=msdn.10))
+flag identifies updates covered by a
+[separate WSUS infrastructure rule](https://learn.microsoft.com/en-us/previous-versions/ms822159(v=msdn.10));
+such updates and updates with unknown infrastructure status are preserved for
+review, not automatically considered eligible or ineligible.
+
+The shared finding contains `Status` (`Eligible`, `Ineligible`, or
+`Indeterminate`), `Reasons`, and `Evidence` such as the classification GUID,
+product ancestry and matched category GUIDs. `Indeterminate` takes precedence
+over a known mismatch but retains that mismatch in the reasons. No finding
+grants permission to approve or decline; existing approvals and client
+applicability are not evaluated. The implementation follows the documented
+[subscription hierarchy](https://learn.microsoft.com/en-us/previous-versions/ms820580(v=msdn.10))
+and [update identity methods](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752700(v=vs.85)).
+Live integration, including how effective upstream selections are reflected
+in downstream subscription snapshots, has not been validated.
+
+For future catalogue processing, a documented
+[`WsusObjectNotFoundException`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms753048(v=vs.85))
+as the underlying cause of an individual metadata read stops reads for that
+update and returns an `Indeterminate` finding with the failed read and original
+message in `Evidence.MissingObject`. A stale update revision can cause this;
+a missing ancestor does not prove the update itself is gone. Null or
+incomplete metadata is also indeterminate but does not report an exception.
+Callers should log the per-update finding with the update identity and may
+continue to the next item. Other exceptions, including permission, transport,
+and object-not-found wrappers with a different underlying cause, propagate
+unchanged. Callers must surface those as failures, not keep processing under
+an assumption that the catalogue is empty or individual objects are missing.
+
 ## Runtime requirements and diagnostics
 
 Use **64-bit Windows PowerShell 5.1 Desktop** on Windows with the WSUS
@@ -210,8 +260,9 @@ read-only operations, not writes made solely to test permissions.
 ## Remaining work
 
 Native ShouldProcess authorization is implemented for synchronization; update
-mutations and policy simulation remain unavailable. Subscription matching is
-tracked in #5, safe category filtering in #6, superseded and expired handling
+mutations and policy simulation remain unavailable. Internal subscription
+matching is implemented in #5. Remaining work includes safe category
+filtering in #6, superseded and expired handling
 in #7, language filtering in #8, restoration in #9, and safe approval/upgrade
 eligibility in #10. The temporary blanket update-mutation regression guard
 and permanent-deletion prohibition remain in place until legitimate update

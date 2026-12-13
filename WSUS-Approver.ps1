@@ -5,6 +5,11 @@
 .DESCRIPTION
     This intermediate version is not production ready. It can synchronize WSUS,
     but policy declination, approval, and restoration are not implemented. It
+    reads the current subscription after synchronization handling. The internal
+    subscription evaluator requires a selected classification and at least one
+    selected product (directly or through its family or company). Unresolved
+    metadata and WSUS infrastructure updates are preserved for review. These
+    findings are not update actions or an operational policy simulation. It
     returns exit code 50 rather than reporting incomplete policy work as success.
     It never deletes update metadata or content.
     Requires Windows PowerShell 5.1 Desktop in a 64-bit process and the UpdateServices module.
@@ -379,6 +384,236 @@ function Get-EffectivePolicy {
     }
 }
 
+function Get-WsusSubscriptionSelection {
+    param ($Wsus)
+
+    # ISubscription captures selections when obtained; synchronization may
+    # have taken hours since the instance used for the preflight was opened.
+    $read = 'current subscription'
+    try {
+        $subscription = $Wsus.GetSubscription()
+        $read = 'selected product categories'
+        $categories = $subscription.GetUpdateCategories()
+        $read = 'selected classifications'
+        $classifications = $subscription.GetUpdateClassifications()
+    }
+    catch {
+        throw [System.InvalidOperationException]::new(
+            ('Could not read WSUS {0}.' -f $read), $_.Exception
+        )
+    }
+
+    if ($null -eq $categories -or $null -eq $classifications) {
+        throw 'WSUS did not return both subscription selection collections.'
+    }
+
+    $categoryTypes = @{}
+    $productPathTypes = @('Product')
+    foreach ($category in $categories) {
+        $id = $category.Id
+        $type = [string]$category.Type
+        if ($id -isnot [guid] -or $id -eq [guid]::Empty -or $type -notin @('Product', 'ProductFamily', 'Company')) {
+            throw 'WSUS returned an invalid selected product category identity or type.'
+        }
+        if ($categoryTypes.ContainsKey($id) -and $categoryTypes[$id] -ne $type) {
+            throw ('WSUS returned conflicting types for selected product category {0}.' -f $id)
+        }
+        $categoryTypes[$id] = $type
+    }
+    if ($categoryTypes.Values -contains 'Company') {
+        $productPathTypes += 'ProductFamily', 'Company'
+    }
+    elseif ($categoryTypes.Values -contains 'ProductFamily') {
+        $productPathTypes += 'ProductFamily'
+    }
+
+    $classificationIds = @{}
+    foreach ($classification in $classifications) {
+        $id = $classification.Id
+        if ($id -isnot [guid] -or $id -eq [guid]::Empty) {
+            throw 'WSUS returned an invalid selected classification identity.'
+        }
+        $classificationIds[$id] = $true
+    }
+
+    return @{
+        CategoryTypes = $categoryTypes
+        ClassificationIds = $classificationIds
+        ProductPathTypes = $productPathTypes
+    }
+}
+
+function Get-WsusUpdateSubscriptionMetadata {
+    param (
+        $Update,
+        [hashtable]$Selection
+    )
+
+    $classification = $null
+    $productPaths = @()
+    $isInfrastructure = $null
+    $missingObject = $null
+
+    try {
+        $read = 'classification'
+        $classification = $Update.GetUpdateClassification()
+        $read = 'product associations'
+        $products = $Update.GetUpdateCategories()
+        $read = 'product category ancestry'
+        foreach ($product in $products) {
+            $category = $product
+            $path = @()
+            foreach ($expectedType in $Selection.ProductPathTypes) {
+                if ($null -eq $category) {
+                    break
+                }
+                $path += [pscustomobject]@{ Id = $category.Id; Type = [string]$category.Type }
+                if ($category.Type -ne $expectedType -or $expectedType -eq $Selection.ProductPathTypes[-1]) {
+                    break
+                }
+                $category = $category.GetParentUpdateCategory()
+            }
+            $productPaths += [pscustomobject]@{ Categories = $path }
+        }
+
+        $read = 'infrastructure status'
+        $isInfrastructure = $Update.IsWsusInfrastructureUpdate
+    }
+    catch {
+        # PowerShell can wrap the WSUS exception more than once, so a typed
+        # catch is not enough. Handle only the documented underlying cause.
+        $cause = $_.Exception.GetBaseException()
+        if ($cause.GetType().FullName -ne 'Microsoft.UpdateServices.Administration.WsusObjectNotFoundException') {
+            throw
+        }
+
+        $missingObject = [pscustomobject]@{ Read = $read; Message = $cause.Message }
+    }
+
+    return [pscustomobject]@{
+        ClassificationId = $classification.Id
+        ProductPaths = $productPaths
+        IsInfrastructure = $isInfrastructure
+        MissingObject = $missingObject
+    }
+}
+
+function New-PolicyFinding {
+    param (
+        [ValidateSet('Eligible', 'Ineligible', 'Indeterminate')]
+        [string]$Status,
+        [string[]]$Reasons,
+        [hashtable]$Evidence
+    )
+
+    return [pscustomobject]@{ Status = $Status; Reasons = $Reasons; Evidence = $Evidence }
+}
+
+function Get-SubscriptionEligibility {
+    param (
+        [hashtable]$Selection,
+        $Metadata
+    )
+
+    $reasons = @()
+    $uncertain = $false
+    if ($null -ne $Metadata.MissingObject) {
+        $reasons += ('A WSUS object was not found while reading {0}; preserve for review.' -f $Metadata.MissingObject.Read)
+        $uncertain = $true
+    }
+
+    $classificationSelected = $false
+    $classificationId = $Metadata.ClassificationId
+    if ($classificationId -isnot [guid] -or $classificationId -eq [guid]::Empty) {
+        $reasons += 'Classification identity is missing or unresolved.'
+        $uncertain = $true
+    }
+    elseif ($Selection.ClassificationIds.ContainsKey($classificationId)) {
+        $classificationSelected = $true
+        $reasons += 'Classification is selected.'
+    }
+    else {
+        $reasons += 'Classification is not selected.'
+    }
+
+    $matchedIds = @{}
+    $parentsById = @{}
+    if (-not $Metadata.ProductPaths) {
+        $reasons += 'No product associations were resolved.'
+        $uncertain = $true
+    }
+    foreach ($productPath in $Metadata.ProductPaths) {
+        $path = $productPath.Categories
+        $pathMatches = @()
+        $validPath = $path.Count -eq $Selection.ProductPathTypes.Count
+        for ($index = 0; $validPath -and $index -lt $path.Count; $index++) {
+            $category = $path[$index]
+            $id = $category.Id
+            $type = $Selection.ProductPathTypes[$index]
+            $validPath = $id -is [guid] -and $id -ne [guid]::Empty -and $category.Type -eq $type
+            if ($validPath -and $Selection.CategoryTypes.ContainsKey($id)) {
+                $validPath = $Selection.CategoryTypes[$id] -eq $type
+                $pathMatches += $id
+            }
+        }
+
+        if (-not $validPath) {
+            $reasons += 'A product association has missing or contradictory category identity or ancestry.'
+            $uncertain = $true
+            continue
+        }
+
+        # A category has one type and parent. Multiple paths can share an
+        # ancestor, but must not disagree about its place in the hierarchy.
+        for ($index = 0; $index -lt $path.Count; $index++) {
+            $category = $path[$index]
+            $parentId = if ($index + 1 -lt $path.Count) { $path[$index + 1].Id }
+            $position = '{0}:{1}' -f $category.Type, $parentId
+            if ($parentsById.ContainsKey($category.Id) -and $parentsById[$category.Id] -ne $position) {
+                $reasons += ('Product hierarchy conflicts for category {0}.' -f $category.Id)
+                $uncertain = $true
+            }
+            $parentsById[$category.Id] = $position
+        }
+        foreach ($id in $pathMatches) {
+            $matchedIds[$id] = $true
+        }
+    }
+    if ($matchedIds.Count -gt 0) {
+        $reasons += 'At least one product matches a selected category.'
+    }
+    elseif ($Metadata.ProductPaths) {
+        $reasons += 'No selected product match was established.'
+    }
+
+    if ($Metadata.IsInfrastructure -isnot [bool]) {
+        $reasons += 'WSUS infrastructure status is unknown; preserve for review.'
+        $uncertain = $true
+    }
+    elseif ($Metadata.IsInfrastructure) {
+        # WSUS has its own approval rule for infrastructure updates. This
+        # policy neither substitutes for that rule nor sets an action.
+        $reasons += 'WSUS infrastructure update; preserve for review.'
+        $uncertain = $true
+    }
+
+    $status = 'Ineligible'
+    if ($uncertain) {
+        $status = 'Indeterminate'
+    }
+    elseif ($classificationSelected -and $matchedIds.Count -gt 0) {
+        $status = 'Eligible'
+    }
+
+    return New-PolicyFinding -Status $status -Reasons @($reasons | Select-Object -Unique) -Evidence @{
+        ClassificationId = $classificationId
+        ProductPaths = $Metadata.ProductPaths
+        MatchedCategoryIds = @($matchedIds.Keys | Sort-Object)
+        IsInfrastructure = $Metadata.IsInfrastructure
+        MissingObject = $Metadata.MissingObject
+    }
+}
+
 function Assert-SynchronizationDeadline {
     param (
         $Timer,
@@ -643,6 +878,9 @@ function Invoke-WSUSApprover {
             -UseSSL:$UseSSL -SkipStart:$NoSync
 
         $script:currentStage = 'processing'
+        $selection = Get-WsusSubscriptionSelection -Wsus $wsus
+        Log ('Read subscription selections: {0} product categories and {1} classifications. No update policy was run.' -f
+            $selection.CategoryTypes.Count, $selection.ClassificationIds.Count)
         throw (New-ExitCodeException -ExitCode 50 -Message 'Policy-based update processing and policy simulation are not implemented; no updates were declined, approved, restored, or deleted.')
     }
     catch {
