@@ -12,8 +12,8 @@
     maintenance; this script never deletes updates or restores declined ones.
     Reported client status can be incomplete or stale; no reported need is not
     proof of future inapplicability. Title-based exclusions can miss localized
-    or unrecognized titles. Real WSUS metadata validation remains work for #11;
-    this version has not been production validated.
+    or unrecognized titles. Read-only real-catalogue acceptance was completed
+    under issue #11; live writes and production deployment were not tested.
     Requires Windows PowerShell 5.1 Desktop in a 64-bit process and the UpdateServices module.
     Diagnostics are written to the logs directory and to the error stream on failure.
 
@@ -80,7 +80,8 @@
 
 .NOTES
     The script logs its actions to a uniquely named log file in the 'logs' directory under its root.
-    Its per-execution logs older than 30 days are removed on a best-effort basis at startup.
+    Its wsus-updatemanager_*.log per-execution logs older than 30 days are removed
+    on a best-effort basis at startup. Previous wsus-approver logs are left untouched.
     Synchronization is enabled by default and is a WSUS write. -WhatIf prevents
     a new synchronization and all update mutations; local diagnostics
     and log retention still run. If synchronization is already active, it is
@@ -115,46 +116,47 @@
     A summary reports evaluated and preserved updates and mutation outcomes.
     PowerShell parameter-binding errors occur before the script body and are not logged or
     assigned the script's standardized exit codes.
-    Repository: https://github.com/dpo007/WSUS-Approver
+    Repository: https://github.com/dpo007/WSUS-UpdateManager
+    Formerly WSUS-Approver; review migration instructions before deployment.
 
 
 .EXAMPLE
-    .\WSUS-Approver.ps1 -AllowedCategories X64
+    .\WSUS-UpdateManager.ps1 -AllowedCategories X64
 
     Starts synchronization if idle, then conservatively declines excluded updates.
 
 .EXAMPLE
-    .\WSUS-Approver.ps1 -AllowedCategories X64 -WhatIf
+    .\WSUS-UpdateManager.ps1 -AllowedCategories X64 -WhatIf
 
     Simulates synchronization and update actions using the existing catalogue.
 
 .EXAMPLE
-    .\WSUS-Approver.ps1 -AllowedCategories X64 -Confirm
+    .\WSUS-UpdateManager.ps1 -AllowedCategories X64 -Confirm
 
     Requests native confirmation before each WSUS mutation.
 
 .EXAMPLE
-    .\WSUS-Approver.ps1 -AllowedCategories X64, Beta -NoSync
+    .\WSUS-UpdateManager.ps1 -AllowedCategories X64, Beta -NoSync
 
     Configures X64 host and Beta permissions, not Preview, without starting sync.
 
 .EXAMPLE
-    .\WSUS-Approver.ps1 -AllowedCategories X64 -AllowedLanguages en -NoSync
+    .\WSUS-UpdateManager.ps1 -AllowedCategories X64 -AllowedLanguages en -NoSync
 
     Allows generic English and its regional variants.
 
 .EXAMPLE
-    .\WSUS-Approver.ps1 -AllowedCategories X64 -AllowedLanguages @() -NoSync
+    .\WSUS-UpdateManager.ps1 -AllowedCategories X64 -AllowedLanguages @() -NoSync
 
     Disables language filtering and skips update-language metadata reads.
 
 .EXAMPLE
-    .\WSUS-Approver.ps1 -AllowedCategories X64 -AutoApprove -ApprovalGroup 'Pilot'
+    .\WSUS-UpdateManager.ps1 -AllowedCategories X64 -AutoApprove -ApprovalGroup 'Pilot'
 
     Enables eligible installation approvals for the explicitly selected group.
 
 .EXAMPLE
-    .\WSUS-Approver.ps1 -AllowedCategories X64 -RetireDeselectedProducts -NoSync -WhatIf
+    .\WSUS-UpdateManager.ps1 -AllowedCategories X64 -RetireDeselectedProducts -NoSync -WhatIf
 
     Reviews proposed retirement without starting synchronization or changing WSUS.
 #>
@@ -180,7 +182,7 @@ $ErrorActionPreference = 'Stop'
 # from overwriting one another.
 $script:logFolder = Join-Path $PSScriptRoot 'logs'
 $script:logFile = Join-Path $script:logFolder (
-    'wsus-approver_{0}_{1}.log' -f (Get-Date -Format 'yyyyMMdd_HHmmss_fff'), [guid]::NewGuid().ToString('N')
+    'wsus-updatemanager_{0}_{1}.log' -f (Get-Date -Format 'yyyyMMdd_HHmmss_fff'), [guid]::NewGuid().ToString('N')
 )
 $script:diagnosticsLogAvailable = $false
 $script:currentStage = 'startup'
@@ -214,7 +216,7 @@ function Log {
             # sending this and subsequent messages to standard error.
             $script:diagnosticsLogAvailable = $false
             [System.Console]::Error.WriteLine(
-                ('WSUS-Approver could not continue writing its diagnostic log at "{0}": {1}' -f
+                ('WSUS-UpdateManager could not continue writing its diagnostic log at "{0}": {1}' -f
                     $script:logFile, $_.Exception.Message)
             )
             [System.Console]::Error.WriteLine($logEntry)
@@ -241,19 +243,19 @@ function Test-RuntimePrerequisites {
     )
 
     if (-not $Runtime.IsWindows) {
-        return @{ ExitCode = 10; Message = 'WSUS-Approver requires Windows.' }
+        return @{ ExitCode = 10; Message = 'WSUS-UpdateManager requires Windows.' }
     }
 
     if ($Runtime.Edition -ne 'Desktop') {
-        return @{ ExitCode = 11; Message = 'WSUS-Approver requires Windows PowerShell Desktop edition.' }
+        return @{ ExitCode = 11; Message = 'WSUS-UpdateManager requires Windows PowerShell Desktop edition.' }
     }
 
     if ($Runtime.Version.Major -ne 5 -or $Runtime.Version.Minor -ne 1) {
-        return @{ ExitCode = 12; Message = 'WSUS-Approver requires Windows PowerShell 5.1.' }
+        return @{ ExitCode = 12; Message = 'WSUS-UpdateManager requires Windows PowerShell 5.1.' }
     }
 
     if (-not $Runtime.Is64Bit) {
-        return @{ ExitCode = 13; Message = 'WSUS-Approver requires a 64-bit PowerShell process.' }
+        return @{ ExitCode = 13; Message = 'WSUS-UpdateManager requires a 64-bit PowerShell process.' }
     }
 
     return @{ ExitCode = 0; Message = '' }
@@ -332,7 +334,7 @@ function Start-DiagnosticLogging {
     catch {
         $script:diagnosticsLogAvailable = $false
         [System.Console]::Error.WriteLine(
-            ('WSUS-Approver could not initialize its diagnostic log at "{0}": {1}' -f
+            ('WSUS-UpdateManager could not initialize its diagnostic log at "{0}": {1}' -f
                 $script:logFile, $_.Exception.Message)
         )
         [System.Console]::Error.WriteLine(
@@ -344,12 +346,12 @@ function Start-DiagnosticLogging {
 function Remove-ExpiredDiagnosticLogs {
     try {
         $cutoff = [DateTime]::UtcNow.AddDays(-30)
-        $logFiles = Get-ChildItem -LiteralPath $script:logFolder -Filter 'wsus-approver_*.log' -File -ErrorAction Stop
+        $logFiles = Get-ChildItem -LiteralPath $script:logFolder -Filter 'wsus-updatemanager_*.log' -File -ErrorAction Stop
 
         foreach ($file in $logFiles) {
             # Match only this script's current log filename format. Leave
             # unrelated files, legacy logs, and the active log untouched.
-            if ($file.Name -match '^wsus-approver_\d{8}_\d{6}_\d{3}_[0-9a-f]{32}\.log$' -and
+            if ($file.Name -match '^wsus-updatemanager_\d{8}_\d{6}_\d{3}_[0-9a-f]{32}\.log$' -and
                 $file.FullName -ne $script:logFile -and $file.LastWriteTimeUtc -lt $cutoff) {
                 try {
                     [System.IO.File]::Delete($file.FullName)
@@ -382,7 +384,7 @@ function Write-FailureDiagnostic {
         $message = 'Failure (exit code {0}): {1}' -f $ExitCode, $ErrorRecord.Exception.Message
     }
     Log $message -ForegroundColor Red
-    Write-Error -Message $message -ErrorId 'WSUSApprover.Failure' -ErrorAction Continue
+    Write-Error -Message $message -ErrorId 'WSUSUpdateManager.Failure' -ErrorAction Continue
     Log ('Exception type: {0}' -f $ErrorRecord.Exception.GetType().FullName) -ForegroundColor Red
     Log ('Exception details: {0}' -f $ErrorRecord.Exception.ToString()) -ForegroundColor Red
     Log ('Remediation: {0}' -f (Get-ExitCodeRemediation -ExitCode $ExitCode)) -ForegroundColor Yellow
@@ -1405,7 +1407,7 @@ function Invoke-WsusSynchronization {
 #################
 # Main Entry Point
 ###################
-function Invoke-WSUSApprover {
+function Invoke-WSUSUpdateManager {
     $exitCode = 0
     $script:currentStage = 'startup'
     $script:mutationAttempted = $false
@@ -1571,5 +1573,5 @@ function Invoke-WSUSApprover {
 # Dot-sourcing defines the functions without running the script, which lets
 # tests exercise them directly. A normal invocation exits with the result.
 if ($MyInvocation.InvocationName -ne '.') {
-    exit (Invoke-WSUSApprover)
+    exit (Invoke-WSUSUpdateManager)
 }

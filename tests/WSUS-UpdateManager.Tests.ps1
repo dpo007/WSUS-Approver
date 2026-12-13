@@ -1,5 +1,5 @@
 BeforeAll {
-    $scriptPath = Join-Path $PSScriptRoot '..\WSUS-Approver.ps1'
+    $scriptPath = Join-Path $PSScriptRoot '..\WSUS-UpdateManager.ps1'
     $tokens = $null
     $parseErrors = $null
     $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile(
@@ -9,9 +9,9 @@ BeforeAll {
     )
 
     $script:fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) (
-        'WSUS-Approver.Tests-{0}' -f [guid]::NewGuid().ToString('N')
+        'WSUS-UpdateManager.Tests-{0}' -f [guid]::NewGuid().ToString('N')
     )
-    $script:fixtureScript = Join-Path $script:fixtureRoot 'WSUS-Approver.ps1'
+    $script:fixtureScript = Join-Path $script:fixtureRoot 'WSUS-UpdateManager.ps1'
     $script:fixtureModuleRoot = Join-Path $script:fixtureRoot 'Modules'
     $script:emptyModuleRoot = Join-Path $script:fixtureRoot 'NoModules'
     $script:fixtureModulePath = Join-Path $script:fixtureModuleRoot 'UpdateServices'
@@ -22,14 +22,14 @@ BeforeAll {
     Copy-Item -LiteralPath $scriptPath -Destination $script:fixtureScript
 
     @'
-if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'importFailure') {
+if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'importFailure') {
     throw [System.Exception]::new('Test module import failure')
 }
 
 $script:statusCalls = 0
 $script:historyCalls = 0
 
-if ($env:WSUS_APPROVER_TEST_SCENARIO -like 'op*') {
+if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -like 'op*') {
     Add-Type -TypeDefinition 'namespace Microsoft.UpdateServices.Administration {
         public enum PublicationState { Published, Expired }
         public enum UpdateApprovalAction { Install, Uninstall, NotApproved, All }
@@ -41,7 +41,7 @@ if ($env:WSUS_APPROVER_TEST_SCENARIO -like 'op*') {
         Id = [guid]'11111111-2222-3333-4444-555555555555'
         Type = 'Product'
     }
-    $classificationId = if ($env:WSUS_APPROVER_TEST_SCENARIO -like '*Upgrade*') {
+    $classificationId = if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -like '*Upgrade*') {
         '3689bdc8-b205-4af4-8d4a-a63924c5e9d5'
     }
     else {
@@ -53,7 +53,7 @@ if ($env:WSUS_APPROVER_TEST_SCENARIO -like 'op*') {
 function Write-TestOperation {
     param([string]$Name)
     [System.IO.File]::AppendAllText(
-        $env:WSUS_APPROVER_TEST_OPERATIONS,
+        $env:WSUS_UPDATEMANAGER_TEST_OPERATIONS,
         ($Name + [Environment]::NewLine),
         [System.Text.Encoding]::UTF8
     )
@@ -71,12 +71,12 @@ function Get-WsusServer {
         [switch]$UseSsl
     )
 
-    if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('appendFailureSuccess', 'appendFailureConnection')) {
-        $log = Get-ChildItem -LiteralPath $env:WSUS_APPROVER_TEST_LOG_FOLDER -Filter 'wsus-approver_*.log' -File | Select-Object -First 1
+    if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -in @('appendFailureSuccess', 'appendFailureConnection')) {
+        $log = Get-ChildItem -LiteralPath $env:WSUS_UPDATEMANAGER_TEST_LOG_FOLDER -Filter 'wsus-updatemanager_*.log' -File | Select-Object -First 1
         $script:logLock = [System.IO.File]::Open($log.FullName, 'Open', 'ReadWrite', 'None')
     }
 
-    switch ($env:WSUS_APPROVER_TEST_SCENARIO) {
+    switch ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO) {
         { $_ -in @('connectionFailure', 'appendFailureConnection') } {
             throw [System.Exception]::new('Test WSUS endpoint unavailable')
         }
@@ -89,28 +89,28 @@ function Get-WsusServer {
     $script:testSubscription | Add-Member -MemberType ScriptMethod -Name GetSynchronizationStatus -Value {
         Write-TestOperation 'status'
         $script:statusCalls++
-        if (($env:WSUS_APPROVER_TEST_SCENARIO -eq 'deadlineInitialStatus' -and $script:statusCalls -eq 1) -or
-            ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'deadlineStartStatus' -and $script:statusCalls -eq 2) -or
-            ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'deadlinePollStatus' -and $script:statusCalls -eq 3)) {
+        if (($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'deadlineInitialStatus' -and $script:statusCalls -eq 1) -or
+            ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'deadlineStartStatus' -and $script:statusCalls -eq 2) -or
+            ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'deadlinePollStatus' -and $script:statusCalls -eq 3)) {
             # Simulate the deadline passing during this API call, without waiting.
-            $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '1'
+            $env:WSUS_UPDATEMANAGER_TEST_DEADLINE_EXPIRED = '1'
         }
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'syncFailure') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'syncFailure') {
             throw [System.Exception]::new('Test synchronization status failure')
         }
 
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('alreadyRunning', 'alreadyStopping', 'staleCanceled') -and $script:statusCalls -eq 1) {
-            if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('alreadyStopping', 'staleCanceled')) {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -in @('alreadyRunning', 'alreadyStopping', 'staleCanceled') -and $script:statusCalls -eq 1) {
+            if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -in @('alreadyStopping', 'staleCanceled')) {
                 return 'Stopping'
             }
             return 'Running'
         }
 
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'raceDuringAuthorization' -and $script:statusCalls -eq 2) {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'raceDuringAuthorization' -and $script:statusCalls -eq 2) {
             return 'Running'
         }
 
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'syncPoll') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'syncPoll') {
             if ($script:statusCalls -eq 3) {
                 return 'Running'
             }
@@ -123,10 +123,10 @@ function Get-WsusServer {
     }
     $script:testSubscription | Add-Member -MemberType ScriptMethod -Name StartSynchronization -Value {
         Write-TestOperation 'start'
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'deadlineStartCall') {
-            $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '1'
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'deadlineStartCall') {
+            $env:WSUS_UPDATEMANAGER_TEST_DEADLINE_EXPIRED = '1'
         }
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'startFailure') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'startFailure') {
             throw [System.Exception]::new('Test synchronization start failure')
         }
         return [pscustomobject]@{ Result = 'synchronization started' }
@@ -134,20 +134,20 @@ function Get-WsusServer {
     $script:testSubscription | Add-Member -MemberType ScriptMethod -Name GetLastSynchronizationInfo -Value {
         Write-TestOperation 'history'
         $script:historyCalls++
-        if (($env:WSUS_APPROVER_TEST_SCENARIO -eq 'deadlineBaselineHistory' -and $script:historyCalls -eq 1) -or
-            ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'deadlineResultHistory' -and $script:historyCalls -eq 2)) {
-            $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '1'
+        if (($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'deadlineBaselineHistory' -and $script:historyCalls -eq 1) -or
+            ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'deadlineResultHistory' -and $script:historyCalls -eq 2)) {
+            $env:WSUS_UPDATEMANAGER_TEST_DEADLINE_EXPIRED = '1'
         }
         $id = '11111111-1111-1111-1111-111111111111'
         $result = 'Succeeded'
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'staleCanceled') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'staleCanceled') {
             $result = 'Canceled'
         }
         if ($script:historyCalls -gt 1) {
-            if ($env:WSUS_APPROVER_TEST_SCENARIO -ne 'staleCanceled') {
+            if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -ne 'staleCanceled') {
                 $id = '22222222-2222-2222-2222-222222222222'
             }
-            switch ($env:WSUS_APPROVER_TEST_SCENARIO) {
+            switch ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO) {
                 'syncFailed' { $result = 'Failed' }
                 'alreadyStopping' { $result = 'Canceled' }
                 'syncCanceled' { $result = 'Canceled' }
@@ -158,8 +158,8 @@ function Get-WsusServer {
     }
     $script:testSubscription | Add-Member -MemberType ScriptMethod -Name GetUpdateCategories -Value {
         Write-TestOperation 'selectedCategories'
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -like 'op*') {
-            if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireUnresolvedAncestry') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -like 'op*') {
+            if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opRetireUnresolvedAncestry') {
                 return ,@([pscustomobject]@{
                     Id = [guid]'33333333-4444-5555-6666-777777777777'
                     Type = 'ProductFamily'
@@ -167,10 +167,10 @@ function Get-WsusServer {
             }
             return ,@($script:product)
         }
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'categoryReadFailure') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'categoryReadFailure') {
             throw [System.Exception]::new('Test selected category read failure')
         }
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'nullSelections') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'nullSelections') {
             return $null
         }
         # The documented API returns a collection, including when empty.
@@ -178,13 +178,13 @@ function Get-WsusServer {
     }
     $script:testSubscription | Add-Member -MemberType ScriptMethod -Name GetUpdateClassifications -Value {
         Write-TestOperation 'selectedClassifications'
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -like 'op*') {
-            if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseClassificationAfterRefresh') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -like 'op*') {
+            if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opLicenseClassificationAfterRefresh') {
                 return ,@($script:classification, [pscustomobject]@{ Id = [guid]'5c9376ab-8ce6-464a-b136-22113dd69801' })
             }
             return ,@($script:classification)
         }
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'classificationPermissionFailure') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'classificationPermissionFailure') {
             throw [System.UnauthorizedAccessException]::new('Test classification access denied')
         }
         return ,@()
@@ -193,10 +193,10 @@ function Get-WsusServer {
     $server = New-Object PSObject
     $server | Add-Member -MemberType ScriptMethod -Name GetSubscription -Value {
         Write-TestOperation 'subscription'
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'readPermissionFailure') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'readPermissionFailure') {
             throw [System.UnauthorizedAccessException]::new('Test WSUS subscription-read permission denied')
         }
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'readConnectionFailure') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'readConnectionFailure') {
             throw [System.Exception]::new('Test WSUS subscription-read connection failure')
         }
 
@@ -204,11 +204,11 @@ function Get-WsusServer {
     }
     $server | Add-Member -MemberType ScriptMethod -Name GetUpdates -Value {
         Write-TestOperation 'GetUpdates'
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opEnumerationFailure') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opEnumerationFailure') {
             throw 'Test update enumeration failure'
         }
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -like 'op*') {
-            $scenario = $env:WSUS_APPROVER_TEST_SCENARIO
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -like 'op*') {
+            $scenario = $env:WSUS_UPDATEMANAGER_TEST_SCENARIO
             if ($scenario -like 'opRerun*' -and $null -ne $script:fixtureUpdate) {
                 return ,@($script:fixtureUpdate)
             }
@@ -253,16 +253,16 @@ function Get-WsusServer {
                 $update.HasStaleUpdateApprovals = 'unknown'
             }
             $update | Add-Member ScriptMethod GetUpdateClassification {
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireClassification') {
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opRetireClassification') {
                     return [pscustomobject]@{ Id = [guid]'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
                 }
-                if ($this.WasRefreshed -and $env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseClassificationAfterRefresh') {
+                if ($this.WasRefreshed -and $env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opLicenseClassificationAfterRefresh') {
                     return [pscustomobject]@{ Id = [guid]'5c9376ab-8ce6-464a-b136-22113dd69801' }
                 }
                 return $script:classification
             }
             $update | Add-Member ScriptMethod GetUpdateCategories {
-                $scenario = $env:WSUS_APPROVER_TEST_SCENARIO
+                $scenario = $env:WSUS_UPDATEMANAGER_TEST_SCENARIO
                 if ($scenario -like 'opRetire*' -and
                     $scenario -notin @('opRetireSelected', 'opRetireClassification', 'opRetireCategory',
                         'opRetireLanguage', 'opRetireArchitecture', 'opRetireBeta')) {
@@ -275,7 +275,7 @@ function Get-WsusServer {
                     if ($scenario -eq 'opRetireShared') { return ,@($other, $script:product) }
                     return ,@($other)
                 }
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opUpgradeUnselected') {
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opUpgradeUnselected') {
                     return ,@([pscustomobject]@{
                         Id = [guid]'22222222-3333-4444-5555-666666666666'
                         Type = 'Product'
@@ -285,10 +285,10 @@ function Get-WsusServer {
             }
             $update | Add-Member ScriptMethod GetRelatedUpdates {
                 param($relationship)
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('opRetireBundle', 'opRetireCategoryBundle')) {
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -in @('opRetireBundle', 'opRetireCategoryBundle')) {
                     return ,@([pscustomobject]@{ Title = 'Bundled child' })
                 }
-                if ($this.WasRefreshed -and $env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseBundleAfterRefresh') {
+                if ($this.WasRefreshed -and $env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opLicenseBundleAfterRefresh') {
                     return ,@([pscustomobject]@{
                         Id = [pscustomobject]@{
                             UpdateId = [guid]'cccccccc-1111-2222-3333-444444444444'
@@ -300,10 +300,10 @@ function Get-WsusServer {
             }
             $update | Add-Member ScriptMethod GetSupportedUpdateLanguages {
                 $languages = New-Object System.Collections.Specialized.StringCollection
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireLanguage') {
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opRetireLanguage') {
                     $null = $languages.Add('fr-fr')
                 }
-                elseif ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireUncertainLanguage') {
+                elseif ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opRetireUncertainLanguage') {
                     $null = $languages.Add('invalid language')
                 }
                 else {
@@ -313,9 +313,9 @@ function Get-WsusServer {
             }
             $update | Add-Member ScriptMethod GetUpdateApprovals {
                 Write-TestOperation 'approvals'
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -like '*MissingApproval') { return $null }
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -like 'opRetire*') {
-                    if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireEmptyApproval') { return ,@() }
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -like '*MissingApproval') { return $null }
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -like 'opRetire*') {
+                    if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opRetireEmptyApproval') { return ,@() }
                     $approval = [pscustomobject]@{
                         Id = [guid]'44444444-5555-6666-7777-888888888888'
                         ComputerTargetGroupId = [guid]'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
@@ -326,7 +326,7 @@ function Get-WsusServer {
                         Action = [Microsoft.UpdateServices.Administration.UpdateApprovalAction]::Install
                         State = [Microsoft.UpdateServices.Administration.UpdateApprovalState]::Active
                     }
-                    switch ($env:WSUS_APPROVER_TEST_SCENARIO) {
+                    switch ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO) {
                         'opRetireInvalidApproval' { $approval.Action = 'Install' }
                         'opRetireRemoval' { $approval.Action = [Microsoft.UpdateServices.Administration.UpdateApprovalAction]::Uninstall }
                         'opRetireOtherDecision' { $approval.Action = [Microsoft.UpdateServices.Administration.UpdateApprovalAction]::NotApproved }
@@ -336,15 +336,15 @@ function Get-WsusServer {
                         'opRetireMissingGroupId' { $approval.ComputerTargetGroupId = [guid]::Empty }
                         'opRetirePending' { $approval.State = [Microsoft.UpdateServices.Administration.UpdateApprovalState]::Pending }
                     }
-                    if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireMixed') {
+                    if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opRetireMixed') {
                         $otherApproval = $approval.PSObject.Copy()
                         $otherApproval.Action = [Microsoft.UpdateServices.Administration.UpdateApprovalAction]::Uninstall
                         return ,@($approval, $otherApproval)
                     }
                     return ,@($approval)
                 }
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -like '*OtherGroupApproval') { return ,@('existing decision') }
-                if ($this.WasRefreshed -and $env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseApprovalAfterRefresh') {
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -like '*OtherGroupApproval') { return ,@('existing decision') }
+                if ($this.WasRefreshed -and $env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opLicenseApprovalAfterRefresh') {
                     return ,@('new administrative decision')
                 }
                 return ,@()
@@ -352,52 +352,52 @@ function Get-WsusServer {
             $update | Add-Member ScriptMethod GetSummary {
                 param($scope)
                 Write-TestOperation ('summary-{0}' -f $scope.IncludeDownstreamComputerTargets)
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('opMissingStatus', 'opRetireMissingStatus')) { return $null }
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -in @('opMissingStatus', 'opRetireMissingStatus')) { return $null }
                 return [pscustomobject]@{
                     NotInstalledCount = [int](
-                        $env:WSUS_APPROVER_TEST_SCENARIO -in @('opNeeded', 'opRetireNeeded') -or
-                        ($env:WSUS_APPROVER_TEST_SCENARIO -in @('opDownstreamNeeded', 'opRetireDownstreamNeeded') -and $scope.IncludeDownstreamComputerTargets)
+                        $env:WSUS_UPDATEMANAGER_TEST_SCENARIO -in @('opNeeded', 'opRetireNeeded') -or
+                        ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -in @('opDownstreamNeeded', 'opRetireDownstreamNeeded') -and $scope.IncludeDownstreamComputerTargets)
                     )
-                    DownloadedCount = [int]($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireDownloaded')
-                    FailedCount = [int]($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireFailed')
-                    InstalledPendingRebootCount = [int]($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetirePendingReboot')
-                    UnknownCount = if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opRetireInvalidStatus') {
+                    DownloadedCount = [int]($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opRetireDownloaded')
+                    FailedCount = [int]($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opRetireFailed')
+                    InstalledPendingRebootCount = [int]($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opRetirePendingReboot')
+                    UnknownCount = if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opRetireInvalidStatus') {
                         'unknown'
                     }
                     else {
-                        [int]($env:WSUS_APPROVER_TEST_SCENARIO -in @('opUnknown', 'opRetireUnknown'))
+                        [int]($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -in @('opUnknown', 'opRetireUnknown'))
                     }
                 }
             }
             $update | Add-Member ScriptMethod Decline {
                 Write-TestOperation 'decline'
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('opFailDecline', 'opRetireFailDecline')) { throw 'Test decline failure' }
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -in @('opFailDecline', 'opRetireFailDecline')) { throw 'Test decline failure' }
                 $this.IsDeclined = $true
             }
             $update | Add-Member ScriptMethod AcceptLicenseAgreement {
                 Write-TestOperation 'license'
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opFailLicense') { throw 'Test license failure' }
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -ne 'opUnconfirmedLicense') {
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opFailLicense') { throw 'Test license failure' }
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -ne 'opUnconfirmedLicense') {
                     $this.RequiresLicenseAgreementAcceptance = $false
                 }
             }
             $update | Add-Member ScriptMethod Refresh {
                 Write-TestOperation 'refresh'
                 $this.WasRefreshed = $true
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseExpiredAfterRefresh') {
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opLicenseExpiredAfterRefresh') {
                     $this.PublicationState = [Microsoft.UpdateServices.Administration.PublicationState]::Expired
                 }
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicensePolicyAfterRefresh') {
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opLicensePolicyAfterRefresh') {
                     $this.Title = 'Update Preview for Windows 11'
                 }
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseIdentityAfterRefresh') {
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opLicenseIdentityAfterRefresh') {
                     $this.Id.RevisionNumber = 0
                 }
             }
             $update | Add-Member ScriptMethod Approve {
                 param($action, $group)
                 Write-TestOperation ('approve-{0}-{1}' -f $action, $group.Name)
-                if ($env:WSUS_APPROVER_TEST_SCENARIO -match 'FailApprove') { throw 'Test approval failure' }
+                if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -match 'FailApprove') { throw 'Test approval failure' }
                 $this.IsApproved = $true
             }
             switch ($scenario) {
@@ -429,17 +429,17 @@ function Get-WsusServer {
     }
     $server | Add-Member ScriptMethod GetConfiguration {
         Write-TestOperation 'configuration'
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opReplicaConfigMissing') { return $null }
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opReplicaConfigInvalid') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opReplicaConfigMissing') { return $null }
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opReplicaConfigInvalid') {
             return [pscustomobject]@{ IsReplicaServer = 'unknown' }
         }
-        return [pscustomobject]@{ IsReplicaServer = ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opReplica') }
+        return [pscustomobject]@{ IsReplicaServer = ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opReplica') }
     }
     $server | Add-Member ScriptMethod GetComputerTargetGroups {
         Write-TestOperation 'groups'
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opMissingGroup') { return ,@() }
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opMissingGroup') { return ,@() }
         $group = [pscustomobject]@{ Name = 'Pilot'; Id = [guid]'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opAmbiguousGroup') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_SCENARIO -eq 'opAmbiguousGroup') {
             return ,@($group, $group)
         }
         return ,@($group)
@@ -451,7 +451,7 @@ function Get-WsusServer {
 Export-ModuleMember -Function Get-WsusServer, Start-Sleep
 '@ | Set-Content -LiteralPath (Join-Path $script:fixtureModulePath 'UpdateServices.psm1') -Encoding ASCII
 
-    function Invoke-WSUSApproverProcess {
+    function Invoke-WSUSUpdateManagerProcess {
         param (
             [Parameter(Mandatory = $true)]
             [string]$PowerShellPath,
@@ -477,9 +477,9 @@ Export-ModuleMember -Function Get-WsusServer, Start-Sleep
         )
 
         $previousModulePath = $env:PSModulePath
-        $previousScenario = $env:WSUS_APPROVER_TEST_SCENARIO
-        $previousLogFolder = $env:WSUS_APPROVER_TEST_LOG_FOLDER
-        $previousOperations = $env:WSUS_APPROVER_TEST_OPERATIONS
+        $previousScenario = $env:WSUS_UPDATEMANAGER_TEST_SCENARIO
+        $previousLogFolder = $env:WSUS_UPDATEMANAGER_TEST_LOG_FOLDER
+        $previousOperations = $env:WSUS_UPDATEMANAGER_TEST_OPERATIONS
         $previousErrorActionPreference = $ErrorActionPreference
         try {
             $logsPath = Join-Path $script:fixtureRoot 'logs'
@@ -491,11 +491,11 @@ Export-ModuleMember -Function Get-WsusServer, Start-Sleep
             }
 
             $env:PSModulePath = $ModulePath
-            $env:WSUS_APPROVER_TEST_SCENARIO = $Scenario
-            $env:WSUS_APPROVER_TEST_LOG_FOLDER = $logsPath
-            $env:WSUS_APPROVER_TEST_OPERATIONS = Join-Path $script:fixtureRoot 'operations.txt'
-            if (Test-Path -LiteralPath $env:WSUS_APPROVER_TEST_OPERATIONS) {
-                Remove-Item -LiteralPath $env:WSUS_APPROVER_TEST_OPERATIONS -Force
+            $env:WSUS_UPDATEMANAGER_TEST_SCENARIO = $Scenario
+            $env:WSUS_UPDATEMANAGER_TEST_LOG_FOLDER = $logsPath
+            $env:WSUS_UPDATEMANAGER_TEST_OPERATIONS = Join-Path $script:fixtureRoot 'operations.txt'
+            if (Test-Path -LiteralPath $env:WSUS_UPDATEMANAGER_TEST_OPERATIONS) {
+                Remove-Item -LiteralPath $env:WSUS_UPDATEMANAGER_TEST_OPERATIONS -Force
             }
             $ErrorActionPreference = 'Continue'
             $stderrPath = Join-Path $script:fixtureRoot 'stderr.txt'
@@ -559,11 +559,11 @@ if ($Mode -eq 'authorizationDeadline') {
     }
 }
 if ($Mode -eq 'deadlineDuringAttemptLog') {
-    $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '0'
+    $env:WSUS_UPDATEMANAGER_TEST_DEADLINE_EXPIRED = '0'
     $deadlineImplementation = ${function:Assert-SynchronizationDeadline}
     function Assert-SynchronizationDeadline {
         param($Timer, [timespan]$Timeout)
-        if ($env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED -eq '1') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_DEADLINE_EXPIRED -eq '1') {
             $Timeout = [timespan]::Zero
         }
         & $deadlineImplementation -Timer $Timer -Timeout $Timeout
@@ -579,16 +579,16 @@ if ($Mode -eq 'deadlineDuringAttemptLog') {
         & $logImplementation -Message $Message -ForegroundColor $ForegroundColor
         if ($Message -like 'Attempting operation: Start WSUS synchronization*') {
             # Simulate the deadline expiring while the diagnostic entry is written.
-            $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '1'
+            $env:WSUS_UPDATEMANAGER_TEST_DEADLINE_EXPIRED = '1'
         }
     }
 }
 if ($Mode -in @('deadline', 'deadlineNoSync')) {
-    $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '0'
+    $env:WSUS_UPDATEMANAGER_TEST_DEADLINE_EXPIRED = '0'
     $deadlineImplementation = ${function:Assert-SynchronizationDeadline}
     function Assert-SynchronizationDeadline {
         param($Timer, [timespan]$Timeout)
-        if ($env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED -eq '1') {
+        if ($env:WSUS_UPDATEMANAGER_TEST_DEADLINE_EXPIRED -eq '1') {
             $Timeout = [timespan]::Zero
         }
         & $deadlineImplementation -Timer $Timer -Timeout $Timeout
@@ -603,10 +603,10 @@ if ($Mode -eq 'partialFailure') {
     }
 }
 if ($Mode -in @('repeatDecline', 'repeatApprove')) {
-    $first = @(Invoke-WSUSApprover)
+    $first = @(Invoke-WSUSUpdateManager)
     if ($first.Count -ne 1 -or $first[0] -ne 0) { exit 97 }
 }
-$result = @(Invoke-WSUSApprover)
+$result = @(Invoke-WSUSUpdateManager)
 if ($result.Count -ne 1 -or $result[0] -isnot [int]) {
     [Console]::Error.WriteLine(('Unexpected success stream: count={0}; values={1}' -f $result.Count, ($result -join ',')))
     exit 98
@@ -718,15 +718,15 @@ exit $result[0]
                 ExitCode = $processExitCode
                 Output = ((@($output | ForEach-Object { $_.ToString() }) -join "`n") + "`n" + $stderr)
                 StandardError = $stderr
-                Operations = @(Get-Content -LiteralPath $env:WSUS_APPROVER_TEST_OPERATIONS -ErrorAction SilentlyContinue)
+                Operations = @(Get-Content -LiteralPath $env:WSUS_UPDATEMANAGER_TEST_OPERATIONS -ErrorAction SilentlyContinue)
                 LogFiles = @(Get-ChildItem -LiteralPath $logsPath -File -ErrorAction SilentlyContinue)
             }
         }
         finally {
             $env:PSModulePath = $previousModulePath
-            $env:WSUS_APPROVER_TEST_SCENARIO = $previousScenario
-            $env:WSUS_APPROVER_TEST_LOG_FOLDER = $previousLogFolder
-            $env:WSUS_APPROVER_TEST_OPERATIONS = $previousOperations
+            $env:WSUS_UPDATEMANAGER_TEST_SCENARIO = $previousScenario
+            $env:WSUS_UPDATEMANAGER_TEST_LOG_FOLDER = $previousLogFolder
+            $env:WSUS_UPDATEMANAGER_TEST_OPERATIONS = $previousOperations
             $ErrorActionPreference = $previousErrorActionPreference
         }
     }
@@ -740,7 +740,7 @@ AfterAll {
     }
 }
 
-Describe 'WSUS-Approver update deletion safety' {
+Describe 'WSUS-UpdateManager update deletion safety' {
     It 'parses without errors' {
         $scriptAst | Should -Not -BeNullOrEmpty
         $parseErrors | Should -BeNullOrEmpty
@@ -769,7 +769,7 @@ Describe 'WSUS-Approver update deletion safety' {
 
 }
 
-Describe 'WSUS-Approver prerequisite validation and diagnostics' {
+Describe 'WSUS-UpdateManager prerequisite validation and diagnostics' {
     It 'reports the correct code for each unsupported runtime prerequisite' -TestCases @(
         @{ Runtime = @{ IsWindows = $false; Edition = 'Desktop'; Version = [version]'5.1'; Is64Bit = $true }; ExpectedCode = 10 },
         @{ Runtime = @{ IsWindows = $true; Edition = 'Core'; Version = [version]'7.0'; Is64Bit = $true }; ExpectedCode = 11 },
@@ -781,7 +781,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         (Test-RuntimePrerequisites -Runtime $Runtime).ExitCode | Should -Be $ExpectedCode
     }
 
-    Describe 'WSUS-Approver parameter policy' {
+    Describe 'WSUS-UpdateManager parameter policy' {
         It 'accepts architecture <Architecture>' -TestCases @(
             @{ Architecture = 'X64' },
             @{ Architecture = 'X86' },
@@ -841,7 +841,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'fails a no-argument invocation noninteractively before WSUS calls' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot -Arguments @()
 
             $result.ExitCode | Should -Be 20
@@ -857,7 +857,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         ) {
             param($Category)
 
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', $Category)
 
@@ -866,7 +866,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'reports code 20 for an invalid language before synchronization' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-AllowedLanguages', 'xx-zz')
 
@@ -876,7 +876,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'rejects incompatible upgrade options before WSUS calls' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-IncludeUpgrades')
 
@@ -891,7 +891,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         ) {
             param($Port)
 
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-Port', $Port, '-NoSync')
 
@@ -900,7 +900,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'rejects ports above the valid range before WSUS calls' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-Port', '65536')
 
@@ -916,7 +916,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         ) {
             param($Parameter)
 
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', $Parameter)
 
@@ -927,7 +927,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'rejects a non-numeric port through native parameter binding before diagnostics initialize' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-Port', 'not-a-port')
 
@@ -939,7 +939,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'uses native abbreviation rules for common and public parameters' {
-            $whatIfResult = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $whatIfResult = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-WhatI')
 
@@ -947,7 +947,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $whatIfResult.Operations | Should -Not -Contain 'start'
             $whatIfResult.Output | Should -Match 'Skipped operation \(WhatIf\)'
 
-            $serverAbbreviationResult = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $serverAbbreviationResult = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-W', 'wsus.invalid', '-NoSync')
 
@@ -956,7 +956,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'logs normalized effective configuration and defaults' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'x64', '-AllowedLanguages', 'EN-US', '-NoSync')
 
@@ -967,11 +967,11 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'logs the default languages and explicitly empty language policy distinctly' {
-            $default = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $default = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot
             $default.Output | Should -Match 'languages=en-us, en-gb'
 
-            $unrestricted = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $unrestricted = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot -CheckEmptyLanguages
             $unrestricted.ExitCode | Should -Be 0
             $unrestricted.Output | Should -Match 'languages=all languages'
@@ -983,7 +983,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         ) {
             param($Option, $Options)
 
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments (@('-AllowedCategories', 'X64') + $Options)
 
@@ -993,9 +993,9 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
     }
 
-    Describe 'WSUS-Approver synchronization workflow' {
+    Describe 'WSUS-UpdateManager synchronization workflow' {
         It 'starts synchronization by default and checks a new successful result before processing' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64')
 
@@ -1012,7 +1012,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'supports native WhatIf, reports the existing-catalogue limitation, and never starts synchronization' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-WhatIf')
 
@@ -1036,12 +1036,12 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $logsPath = Join-Path $script:fixtureRoot 'logs'
             $null = New-Item -ItemType Directory -Path $logsPath -Force
             $expiredLogPath = Join-Path $logsPath (
-                'wsus-approver_20200101_000000_000_{0}.log' -f [guid]::Empty.ToString('N')
+                'wsus-updatemanager_20200101_000000_000_{0}.log' -f [guid]::Empty.ToString('N')
             )
             [System.IO.File]::WriteAllText($expiredLogPath, 'expired')
             [System.IO.File]::SetLastWriteTimeUtc($expiredLogPath, [DateTime]::UtcNow.AddDays(-31))
 
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot -KeepLogs `
                 -Arguments @('-AllowedCategories', 'X64', '-WhatIf', '-NoSync')
 
@@ -1052,7 +1052,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'does not request synchronization when WhatIf is combined with NoSync' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-WhatIf', '-NoSync')
 
@@ -1064,7 +1064,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'does not prompt for a synchronization that NoSync did not request' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-Confirm')
 
@@ -1076,7 +1076,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'does not start or stop an already-running synchronization under WhatIf' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'alreadyRunning' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-WhatIf')
 
@@ -1088,7 +1088,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'starts synchronization after native confirmation is accepted' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Responses @('Y') `
                 -Arguments @('-AllowedCategories', 'X64', '-Confirm')
@@ -1100,7 +1100,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'logs a declined native confirmation as skipped and never waits for a sync that was not started' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -Responses @('N') `
                 -Arguments @('-AllowedCategories', 'X64', '-Confirm')
@@ -1114,7 +1114,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'honors a lower ConfirmPreference without requiring the Confirm switch' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -CheckConfirmPreference -Responses @('Y')
 
@@ -1125,7 +1125,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'keeps native WhatIf messages out of the function integer return value' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot -CheckWhatIfOutput
 
             $result.ExitCode | Should -Be 0
@@ -1134,7 +1134,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'enforces the synchronization deadline if it expires during confirmation' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -CheckAuthorizationDeadline -Responses @('Y')
 
@@ -1145,7 +1145,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'rechecks the deadline after attempt logging and before the synchronization write' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
                 -CheckDeadlineDuringAttemptLog
 
@@ -1158,7 +1158,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'polls running and stopping states before accepting the result' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'syncPoll' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64')
 
@@ -1173,7 +1173,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         ) {
             param($Skip, $Arguments)
 
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'alreadyRunning' -ModulePath $script:fixtureModuleRoot -Arguments $Arguments
 
             $result.ExitCode | Should -Be 0
@@ -1186,7 +1186,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'does not start a sync that begins while native confirmation is pending' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'raceDuringAuthorization' -ModulePath $script:fixtureModuleRoot `
                 -Responses @('Y') `
                 -Arguments @('-AllowedCategories', 'X64', '-Confirm')
@@ -1206,7 +1206,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         ) {
             param($Scenario, $Expected)
 
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64')
 
@@ -1219,7 +1219,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'returns code 41 on timeout without update processing' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot -CheckTimeout
 
             $result.ExitCode | Should -Be 41
@@ -1237,7 +1237,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         ) {
             param($Scenario, $NoSync, $StatusCalls, $HistoryCalls, $Starts)
 
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
                 -CheckSimulatedDeadline -NoSyncForDeadline:$NoSync
 
@@ -1250,7 +1250,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'fails safely when an existing stopped sync has only ambiguous canceled history' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'staleCanceled' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync')
 
@@ -1262,7 +1262,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         }
 
         It 'preserves a synchronization start exception and never processes updates' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'startFailure' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64')
 
@@ -1337,7 +1337,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
 
     It 'rejects PowerShell 7 with an actionable diagnostic and exit code 11' {
         $script:powerShell7Path | Should -Not -BeNullOrEmpty
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:powerShell7Path `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:powerShell7Path `
             -Scenario 'success' -ModulePath $script:emptyModuleRoot
 
         $result.ExitCode | Should -Be 11
@@ -1348,7 +1348,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
     }
 
     It 'returns code 14 and remediation when the WSUS module is missing' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'success' -ModulePath $script:emptyModuleRoot
 
         $result.ExitCode | Should -Be 14
@@ -1358,7 +1358,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
     }
 
     It 'returns code 15 and preserves module import details' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'importFailure' -ModulePath $script:fixtureModuleRoot
 
         $result.ExitCode | Should -Be 15
@@ -1367,7 +1367,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
     }
 
     It 'returns code 30 and preserves failed connection details' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'connectionFailure' -ModulePath $script:fixtureModuleRoot
 
         $result.ExitCode | Should -Be 30
@@ -1376,7 +1376,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
     }
 
     It 'returns code 31 for a verifiable WSUS permission failure' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'permissionFailure' -ModulePath $script:fixtureModuleRoot
 
         $result.ExitCode | Should -Be 31
@@ -1385,7 +1385,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
     }
 
     It 'returns code 31 when a read-only WSUS permission check is denied' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'readPermissionFailure' -ModulePath $script:fixtureModuleRoot
 
         $result.ExitCode | Should -Be 31
@@ -1393,7 +1393,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
     }
 
     It 'returns code 30 when a read-only WSUS connectivity check fails' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'readConnectionFailure' -ModulePath $script:fixtureModuleRoot
 
         $result.ExitCode | Should -Be 30
@@ -1401,7 +1401,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
     }
 
     It 'returns code 40 when synchronization fails' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'syncFailure' -ModulePath $script:fixtureModuleRoot `
             -Arguments @('-WsusServer', 'wsus.invalid', '-Port', '8530', '-AllowedCategories', 'X64')
 
@@ -1411,7 +1411,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
     }
 
     It 'processes an empty catalogue successfully after reading subscription selections' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'success' -ModulePath $script:fixtureModuleRoot
 
         $result.ExitCode | Should -Be 0
@@ -1429,7 +1429,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
     ) {
         param($Scenario, $Code, $Message)
 
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario $Scenario -ModulePath $script:fixtureModuleRoot
 
         $result.ExitCode | Should -Be $Code
@@ -1440,7 +1440,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
     }
 
     It 'returns exactly one integer even when synchronization returns an object' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'success' -ModulePath $script:fixtureModuleRoot -CheckOutputShape
 
         $result.ExitCode | Should -Be 0
@@ -2034,7 +2034,7 @@ namespace Microsoft.UpdateServices.Administration {
     }
 
     It 'retains code 51 and one integer for a simulated partial permission failure' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'success' -ModulePath $script:fixtureModuleRoot -CheckPartialFailure
 
         $result.ExitCode | Should -Be 51
@@ -2044,7 +2044,7 @@ namespace Microsoft.UpdateServices.Administration {
     }
 
     It 'returns code 20 for configuration errors that reach the script body' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
             -Arguments @('-WsusServer', 'wsus.invalid', '-Port', '0')
 
@@ -2053,7 +2053,7 @@ namespace Microsoft.UpdateServices.Administration {
     }
 
     It 'logs the environment, successful preflight, and processing summary' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'success' -ModulePath $script:fixtureModuleRoot
 
         $result.ExitCode | Should -Be 0
@@ -2064,7 +2064,7 @@ namespace Microsoft.UpdateServices.Administration {
     }
 
     It 'falls back to stderr when persistent log initialization fails' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'success' -ModulePath $script:emptyModuleRoot -BlockLogInitialization
 
         $result.ExitCode | Should -Be 14
@@ -2078,7 +2078,7 @@ namespace Microsoft.UpdateServices.Administration {
     ) {
         param($Scenario, $ExpectedCode, $ExpectedMessage)
 
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario $Scenario -ModulePath $script:fixtureModuleRoot
 
         $result.ExitCode | Should -Be $ExpectedCode
@@ -2090,17 +2090,18 @@ namespace Microsoft.UpdateServices.Administration {
     It 'removes only matching per-execution logs older than 30 days' {
         $logsPath = Join-Path $script:fixtureRoot 'logs'
         New-Item -ItemType Directory -Path $logsPath -Force | Out-Null
-        $old = Join-Path $logsPath 'wsus-approver_20200101_010203_123_0123456789abcdef0123456789abcdef.log'
-        $recent = Join-Path $logsPath 'wsus-approver_20200101_010203_123_1123456789abcdef0123456789abcdef.log'
-        $unrelated = Join-Path $logsPath 'wsus-approver_notes.log'
+        $old = Join-Path $logsPath 'wsus-updatemanager_20200101_010203_123_0123456789abcdef0123456789abcdef.log'
+        $recent = Join-Path $logsPath 'wsus-updatemanager_20200101_010203_123_1123456789abcdef0123456789abcdef.log'
+        $unrelated = Join-Path $logsPath 'wsus-updatemanager_notes.log'
         $legacy = Join-Path $logsPath 'wsus-approver_Monday_1AM.Log'
-        foreach ($path in @($old, $recent, $unrelated, $legacy)) {
+        $previousBrand = Join-Path $logsPath 'wsus-approver_20200101_010203_123_3123456789abcdef0123456789abcdef.log'
+        foreach ($path in @($old, $recent, $unrelated, $legacy, $previousBrand)) {
             Set-Content -LiteralPath $path -Value 'test'
             (Get-Item -LiteralPath $path).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-31)
         }
         (Get-Item -LiteralPath $recent).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-29)
 
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'success' -ModulePath $script:fixtureModuleRoot -KeepLogs
 
         $result.ExitCode | Should -Be 0
@@ -2108,17 +2109,18 @@ namespace Microsoft.UpdateServices.Administration {
         Test-Path -LiteralPath $recent | Should -BeTrue
         Test-Path -LiteralPath $unrelated | Should -BeTrue
         Test-Path -LiteralPath $legacy | Should -BeTrue
+        Test-Path -LiteralPath $previousBrand | Should -BeTrue
     }
 
     It 'reports cleanup failures without replacing the primary failure or exit code' {
         $logsPath = Join-Path $script:fixtureRoot 'logs'
         New-Item -ItemType Directory -Path $logsPath -Force | Out-Null
-        $lockedLog = Join-Path $logsPath 'wsus-approver_20200101_010203_123_2123456789abcdef0123456789abcdef.log'
+        $lockedLog = Join-Path $logsPath 'wsus-updatemanager_20200101_010203_123_2123456789abcdef0123456789abcdef.log'
         Set-Content -LiteralPath $lockedLog -Value 'test'
         (Get-Item -LiteralPath $lockedLog).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-31)
         $lock = [System.IO.File]::Open($lockedLog, 'Open', 'Read', 'Read')
         try {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:emptyModuleRoot -KeepLogs
 
             $result.ExitCode | Should -Be 14
@@ -2133,7 +2135,7 @@ namespace Microsoft.UpdateServices.Administration {
 
     Describe 'Operational update processing' {
         It 'preserves an approved deselected product by default with the policy and veto in the log' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opRetireValid' -ModulePath $script:fixtureModuleRoot
 
             $result.ExitCode | Should -Be 0 -Because $result.Output
@@ -2143,7 +2145,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'declines an approved deselected product only with explicit retirement and valid safeguards' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opRetireValid' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts')
 
@@ -2162,7 +2164,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Scenario = 'opRetireCombined' }
         ) {
             param($Scenario)
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts')
 
@@ -2174,7 +2176,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'simulates retirement and warns in the native WhatIf target without mutations' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opRetireValid' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts', '-WhatIf')
 
@@ -2190,7 +2192,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Response = 'N'; Expected = $false }
         ) {
             param($Response, $Expected)
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opRetireValid' -ModulePath $script:fixtureModuleRoot -Responses @($Response) `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts', '-Confirm')
 
@@ -2239,7 +2241,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Scenario = 'opRetireInfrastructure'; Reason = 'infrastructure update' }
         ) {
             param($Scenario, $Reason)
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts', '-AutoApprove', '-ApprovalGroup', 'Pilot')
 
@@ -2256,7 +2258,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'does not approve a retirement candidate when AutoApprove is also enabled' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opRetireValid' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts', '-AutoApprove', '-ApprovalGroup', 'Pilot')
 
@@ -2267,7 +2269,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'still requires an explicit approval group when retirement and AutoApprove are combined' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opRetireValid' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts', '-AutoApprove')
 
@@ -2277,7 +2279,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'rejects invalid update identity before retirement is proposed' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opRetireIdentity' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts')
 
@@ -2287,7 +2289,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'reports possible partial completion when retirement decline fails' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opRetireFailDecline' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-RetireDeselectedProducts')
 
@@ -2298,7 +2300,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'distinguishes identical titles by update GUID and revision in logs and WhatIf targets' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opDistinctDeclineIdentities' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-WhatIf')
 
@@ -2327,7 +2329,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Scenario = 'opIdentityWrongTypeDecline' }
         ) {
             param($Scenario)
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot
 
             $result.ExitCode | Should -Be 50 -Because $result.Output
@@ -2337,7 +2339,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'includes GUID and revision when preserving an update' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opUnknown' -ModulePath $script:fixtureModuleRoot
 
             $result.ExitCode | Should -Be 0 -Because $result.Output
@@ -2373,7 +2375,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'synchronizes and declines a clearly excluded update with no safety veto' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opDecline' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64')
 
@@ -2402,7 +2404,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Scenario = 'opReview' }
         ) {
             param($Scenario)
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot
 
             $result.ExitCode | Should -Be 0 -Because $result.Output
@@ -2412,7 +2414,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'does not approve or accept a license unless opted in' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opLicense' -ModulePath $script:fixtureModuleRoot
 
             $result.ExitCode | Should -Be 0 -Because $result.Output
@@ -2421,7 +2423,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'approves only the explicit group when opted in' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opApprove' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot')
 
@@ -2438,7 +2440,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Scenario = 'opUpgrade' }
         ) {
             param($Scenario)
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot')
 
@@ -2448,7 +2450,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'permits an upgrade only when explicitly enabled' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opUpgrade' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot', '-IncludeUpgrades')
 
@@ -2457,7 +2459,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'does not approve an explicitly enabled upgrade outside the subscription' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opUpgradeUnselected' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot', '-IncludeUpgrades')
 
@@ -2474,7 +2476,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Scenario = 'opReplicaConfigInvalid' }
         ) {
             param($Scenario)
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-AutoApprove', '-ApprovalGroup', 'Pilot')
 
@@ -2489,7 +2491,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Scenario = 'opReplicaConfigInvalid' }
         ) {
             param($Scenario)
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64')
 
@@ -2502,7 +2504,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'rejects ApprovalGroup without AutoApprove before contacting WSUS' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opApprove' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-ApprovalGroup', 'Pilot')
 
@@ -2511,7 +2513,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'simulates decline and synchronization without writes' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opDecline' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-WhatIf')
 
@@ -2523,7 +2525,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'simulates license acceptance and approval independently without writes' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opLicense' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot', '-WhatIf')
 
@@ -2536,7 +2538,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'accepts a required license before approval' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opLicense' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot')
 
@@ -2552,7 +2554,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Scenario = 'opLicenseBundleAfterRefresh'; Reason = 'bundled or unavailable child updates' }
         ) {
             param($Scenario, $Reason)
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot')
 
@@ -2565,7 +2567,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'does not approve when license acceptance remains unconfirmed' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opUnconfirmedLicense' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot')
 
@@ -2576,7 +2578,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'does not approve if the update identity becomes invalid after license acceptance' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opLicenseIdentityAfterRefresh' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot')
 
@@ -2589,7 +2591,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'confirms and performs each required license and approval mutation separately' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opLicense' -ModulePath $script:fixtureModuleRoot -Responses @('Y', 'Y') `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot', '-Confirm')
 
@@ -2598,7 +2600,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'does not approve when approval confirmation is declined after license acceptance' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opLicense' -ModulePath $script:fixtureModuleRoot -Responses @('Y', 'N') `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot', '-Confirm')
 
@@ -2609,7 +2611,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'confirms and performs a decline' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opDecline' -ModulePath $script:fixtureModuleRoot -Responses @('Y') `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-Confirm')
 
@@ -2622,7 +2624,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Scenario = 'opRerunApprove'; Operation = 'approve-Install-Pilot' }
         ) {
             param($Scenario, $Operation)
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot -CheckRepeat
 
             $result.ExitCode | Should -Be 0 -Because $result.Output
@@ -2631,7 +2633,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'reports processing failure after successful synchronization' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opEnumerationFailure' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64')
 
@@ -2642,7 +2644,7 @@ namespace Microsoft.UpdateServices.Administration {
         }
 
         It 'reports partial completion if approval fails after accepting a license' {
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'opLicenseFailApprove' -ModulePath $script:fixtureModuleRoot `
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot')
 
@@ -2657,7 +2659,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Scenario = 'opLicense'; Arguments = @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot', '-Confirm'); Operation = 'license' }
         ) {
             param($Scenario, $Arguments, $Operation)
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot -Arguments $Arguments -Responses @('N')
 
             $result.ExitCode | Should -Be 0 -Because $result.Output
@@ -2672,7 +2674,7 @@ namespace Microsoft.UpdateServices.Administration {
             @{ Scenario = 'opFailLicense'; Arguments = @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot'); Error = 'Test license failure' }
         ) {
             param($Scenario, $Arguments, $Error)
-            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario $Scenario -ModulePath $script:fixtureModuleRoot -Arguments $Arguments
 
             $result.ExitCode | Should -Be 51 -Because $result.Output
@@ -2685,7 +2687,7 @@ namespace Microsoft.UpdateServices.Administration {
     }
 
     It 'distinguishes native parameter binding errors that happen before logging' {
-        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+        $result = Invoke-WSUSUpdateManagerProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
             -Arguments @('-WsusServer', 'wsus.invalid', '-Port', 'not-a-port')
 

@@ -1,17 +1,26 @@
-# WSUS Automatic Approval/Declination
+# WSUS-UpdateManager 2.0
 
-## Status: operational workflow, not production validated
+![WSUS-UpdateManager](img_WSUSUpdateManager.png)
 
-WSUS-Approver synchronizes WSUS and conservatively declines active updates
+## Overview and validation status
+
+WSUS-UpdateManager synchronizes WSUS and conservatively declines active updates
 with a clear administrative policy exclusion. It preserves existing approvals
 by default, reported client need and material uncertainty. Explicit retirement
 of qualifying deselected-product installation approvals is optional.
 Installation approval is explicitly opt-in and requires a named target group. Native PowerShell
 `ShouldProcess` authorizes each WSUS write.
 
-**Do not deploy this version to production.** Acceptance against representative
-real WSUS metadata remains part of #11; the workflow has not been production
-validated.
+The 2.0 runtime completed read-only real-catalogue acceptance under
+[issue #11](https://github.com/dpo007/WSUS-Approver/issues/11). At the accepted
+pre-rebranding baseline, the three final WhatIf runs each evaluated 13,191
+updates. Default mode proposed no mutations; explicit retirement and combined
+retirement/AutoApprove proposed the same 1,100 unique declines, with three
+historical exclusions preserved. No live WSUS writes were attempted. The
+reported offline regression baseline was 292 passing tests in each PowerShell
+edition. This is evidence of policy behavior, not successful live writes or
+production deployment. Review the release status and migration procedure
+before authorizing any production use.
 
 The script manages update policy, not WSUS maintenance. It does not permanently
 delete update metadata, remove content, perform database maintenance or run
@@ -70,31 +79,31 @@ are logged when the script body is reached.
 
 ```powershell
 # Starts synchronization if idle, then conservatively declines exclusions.
-.\WSUS-Approver.ps1 -AllowedCategories X64
+.\WSUS-UpdateManager.ps1 -AllowedCategories X64
 
 # Starts no new synchronization; still waits if another sync is in progress.
-.\WSUS-Approver.ps1 -AllowedCategories X64, ARM64 -NoSync
+.\WSUS-UpdateManager.ps1 -AllowedCategories X64, ARM64 -NoSync
 
 # Configures X64 and Beta (not Preview); skips starting sync.
-.\WSUS-Approver.ps1 -AllowedCategories X64, Beta -NoSync
+.\WSUS-UpdateManager.ps1 -AllowedCategories X64, Beta -NoSync
 
 # Simulates synchronization and update actions without WSUS writes.
-.\WSUS-Approver.ps1 -AllowedCategories X64 -WhatIf
+.\WSUS-UpdateManager.ps1 -AllowedCategories X64 -WhatIf
 
 # Review explicit retirement proposals without starting a synchronization.
-.\WSUS-Approver.ps1 -AllowedCategories X64 -RetireDeselectedProducts -NoSync -WhatIf
+.\WSUS-UpdateManager.ps1 -AllowedCategories X64 -RetireDeselectedProducts -NoSync -WhatIf
 
 # Requests native confirmation before each WSUS write.
-.\WSUS-Approver.ps1 -AllowedCategories X64 -Confirm
+.\WSUS-UpdateManager.ps1 -AllowedCategories X64 -Confirm
 
 # Explicitly selects unrestricted languages.
-.\WSUS-Approver.ps1 -AllowedCategories X64, Beta -AllowedLanguages @() -NoSync
+.\WSUS-UpdateManager.ps1 -AllowedCategories X64, Beta -AllowedLanguages @() -NoSync
 
 # Allows generic English and all regional English variants.
-.\WSUS-Approver.ps1 -AllowedCategories X64 -AllowedLanguages en -NoSync
+.\WSUS-UpdateManager.ps1 -AllowedCategories X64 -AllowedLanguages en -NoSync
 
 # Opt in to approval for a specific pilot group.
-.\WSUS-Approver.ps1 -AllowedCategories X64 -AutoApprove -ApprovalGroup 'Pilot'
+.\WSUS-UpdateManager.ps1 -AllowedCategories X64 -AutoApprove -ApprovalGroup 'Pilot'
 ```
 
 ### Breaking changes and migration
@@ -120,7 +129,33 @@ are logged when the script body is reached.
   `ConfirmPreference` that applies to the medium-impact operation.
 - `-IncludeUpgrades` requires `-AutoApprove` and a named approval group.
 
-The script filename and repository branding remain unchanged during this work.
+- The former `WSUS-Approver.ps1` entrypoint is now `WSUS-UpdateManager.ps1`.
+  Update task actions, wrappers, working directories and monitoring references.
+  The new log prefix is `wsus-updatemanager_`; the error identifier is
+  `WSUSUpdateManager.Failure`. Prior-brand logs are not removed by the new
+  retention rule.
+- A former default approval run must explicitly opt in to `-AutoApprove`
+  and name the intended `-ApprovalGroup`; do not assume All Computers is
+  appropriate. Automatic approval and retirement remain off by default.
+- `-RetireDeselectedProducts` is a separate, optional permission to retire
+  qualifying historical installation approvals. Do not enable it merely
+  to reproduce legacy behavior.
+- Previously declined updates are not restored automatically. The legacy
+  permanent-deletion behavior is removed; use native WSUS maintenance.
+
+The repository is being renamed from `dpo007/WSUS-Approver` to
+`dpo007/WSUS-UpdateManager` as part of the 2.0 release. After the repository
+rename is confirmed, update existing clones rather than cloning anew:
+
+```powershell
+git remote set-url origin https://github.com/dpo007/WSUS-UpdateManager.git
+git fetch --prune origin
+git remote -v
+```
+
+The local directory name is independent of the Git remote. Coordinate any
+local directory rename with existing scripts and automation. Historical
+issue/PR references retain their original URLs; do not rewrite Git history.
 
 ## Synchronization
 
@@ -153,16 +188,8 @@ All`, `No` and `No to All` behavior is retained; the script adds no custom
 confirmation menu. WhatIf and confirmation messages do not enter the function's
 integer success stream.
 
-The reusable authorization rule for issues #5 through #10 is to make each
-operation-owning helper an advanced function with
-`[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]`,
-then call `$PSCmdlet.ShouldProcess(<meaningful target>, <meaningful action>)`
-in that helper immediately before its existing WSUS write. Perform the write
-only when it returns true. Log proposed, skipped, authorized, attempted,
-completed and failed outcomes accurately; do not add a separate confirmation
-preference, suppress native prompts, or prompt twice. Apply this to
-synchronization, declination, approval and license acceptance.
-Do not add permanent update deletion.
+Every WSUS write uses native ShouldProcess authorization at its operation
+boundary. No permanent update deletion is performed.
 
 The wait is bounded to **two hours**, polling at most every **10 seconds**.
 Two hours allows for a lengthy metadata sync without waiting indefinitely;
@@ -408,12 +435,13 @@ rejected; the script never relaunches itself. Configuration is validated
 before runtime checks, so a missing required architecture is reported even on
 an unsupported host.
 
-The script initializes a uniquely named log under `logs` before validation,
+The script initializes a uniquely named `wsus-updatemanager_*.log` file
+under `logs` relative to the script directory before validation,
 records the environment, configuration, failures, remediation and exit code,
 and reports failures on the PowerShell error stream. If logging cannot be
 initialized or written, diagnostics fall back to standard error. Per-execution
 logs older than 30 days are removed on a best-effort basis; unrelated files and
-legacy rotating logs are left untouched. Connection and permission checks use
+legacy rotating logs and previous `wsus-approver_*.log` files are left untouched. Connection and permission checks use
 read-only operations, not writes made solely to test permissions.
 Per-update decision and action logs, including native confirmation targets,
 identify the update GUID and specific revision. If either is invalid or
@@ -446,18 +474,97 @@ review the log and WSUS before retrying.
 | 50 | Processing failure before an update mutation attempt | Implemented |
 | 51 | Processing failure after an update mutation attempt; server state may have changed | Implemented |
 
-## Remaining work
+## Deployment and scheduled-task migration
 
-Further read-only operational acceptance against real WSUS metadata remains
-part of #11; the retirement option has not been production validated.
-Automatic restoration is deferred beyond 2.0 (#9); WSUS handles supersedence
-retirement and maintenance. Permanent deletion remains prohibited.
+Use a stable local directory, for example `C:\Scripts\WSUS-UpdateManager`,
+rather than a developer's working tree. Keep the previous script and its
+configuration available for rollback. Record the existing task's action,
+arguments, trigger, working directory, principal, execution policy and
+settings; export the task XML and retain relevant logs. Do not create a
+second enabled task that can compete with the original.
 
-Restoring an earlier script and scheduled-task configuration stops future use
-of this option but does not reverse WSUS declines, removed approvals or
-accepted licenses. Assess any WSUS changes separately and use supported WSUS
-administration only with explicit authorization; not every effect is
-necessarily reversible.
+Before changing a task, install the approved release in the new directory,
+verify the release identity and script hash, and confirm the account has the
+required WSUS administrative permissions and access to the local log folder.
+Use the organization's existing execution policy and approved service account;
+do not weaken execution policy or grant unnecessary permissions. For a remote
+connection, specify the approved WSUS DNS name, port and SSL choice explicitly.
+
+Run an interactive read-only check from 64-bit Windows PowerShell 5.1:
+
+```powershell
+Set-Location 'C:\Scripts\WSUS-UpdateManager'
+.\WSUS-UpdateManager.ps1 -AllowedCategories X64 -NoSync -WhatIf
+```
+
+Review the effective configuration, proposed actions, GUIDs/revisions,
+summary and exit code. If automatic approval is required, separately review
+`-AutoApprove -ApprovalGroup 'Pilot'` with WhatIf, substituting the intended
+real group. Review retirement separately; do not schedule it by default.
+Confirm the selected products, classifications, languages and groups reflect
+the intended policy. WhatIf still writes local logs and applies retention.
+
+### Example task action and settings
+
+The following constructs an example action and settings object only; it does
+not register, alter or start a task. The action is initially in read-only
+review mode. The script runs in 64-bit Windows PowerShell 5.1 Desktop and
+propagates its exit code to Task Scheduler.
+
+```powershell
+$ScriptDirectory = 'C:\Scripts\WSUS-UpdateManager'
+$PowerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
+$Arguments = '-NoLogo -NoProfile -NonInteractive -Command "& ''C:\Scripts\WSUS-UpdateManager\WSUS-UpdateManager.ps1'' -AllowedCategories X64 -NoSync -WhatIf; exit $LASTEXITCODE"'
+
+$Action = New-ScheduledTaskAction -Execute $PowerShellPath `
+    -Argument $Arguments -WorkingDirectory $ScriptDirectory
+
+$Settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
+    -ExecutionTimeLimit (New-TimeSpan -Hours 4)
+```
+
+Suggested task name: `WSUS - UpdateManager`. Preserve the approved trigger
+and principal, and review settings individually rather than replacing an
+existing settings object blindly. A four-hour execution limit is an example,
+allowing the two-hour synchronization wait plus catalogue processing; WSUS API
+calls themselves are not time-bounded by the script. Adjust for observed
+duration and maintenance windows. A forced task termination can interrupt a
+write and leave partial results. IgnoreNew prevents overlapping instances of
+this task, not other administrators, synchronization or cleanup jobs.
+
+Once review is complete and production use is explicitly approved, remove
+`-NoSync -WhatIf` from the example for the normal synchronization-enabled,
+conservative decline-only run, or retain NoSync if another approved process
+owns synchronization. With X64 alone, the default languages are en-us/en-gb,
+and Preview/Beta, automatic approval, upgrades and approved-product
+retirement are disabled. The example assumes local WSUS on port 8530 without
+SSL. Adapt connection settings before deployment.
+
+Keep independent WSUS maintenance (including expiration and supersedence
+cleanup) outside this task and schedule it separately. The script does not
+replace or depend on a particular maintenance utility. Disable the old
+task before enabling the replacement, verify the first approved run and
+monitor Task Scheduler's result and the script's diagnostics.
+
+### Rollback and recovery
+
+Stop future runs of the new task before restoring the previous script and
+approved task configuration. Do not run the previous script casually: older
+versions may approve automatically, delete update metadata or implement
+different safeguards. Review its actual behavior before authorizing execution.
+
+Restoring files or a scheduled task cannot reverse WSUS declines, removed
+approvals, accepted licenses or an already-started synchronization. Before
+approved WSUS changes, retain appropriate database backups and administrative
+evidence. Investigate partial failures against the actual WSUS state before
+retrying. Where metadata remains, use supported WSUS administration to
+reinstate a previously declined update to Not Approved manually, and review
+approval decisions separately. Not every effect is necessarily reversible.
+
+Automatic restoration remains deferred beyond 2.0 (#9); WSUS handles
+supersedence retirement and maintenance. Permanent deletion remains
+prohibited in this script.
 
 ## Development and tests
 
@@ -470,7 +577,7 @@ run the following in each host:
 Import-Module Pester -RequiredVersion 6.3.0 -Force
 Write-Output "PowerShell: $($PSVersionTable.PSVersion)"
 Write-Output "Pester: $((Get-Module Pester).Version)"
-Invoke-Pester -Path .\tests\WSUS-Approver.Tests.ps1
+Invoke-Pester -Path .\tests\WSUS-UpdateManager.Tests.ps1
 ```
 
 Tests use isolated fake WSUS operations and do not connect to a live server.
