@@ -2,7 +2,7 @@
 
 ![WSUS-UpdateManager](img_WSUSUpdateManager.png)
 
-## Overview and validation status
+## Overview
 
 WSUS-UpdateManager synchronizes WSUS and conservatively declines active updates
 with a clear administrative policy exclusion. It preserves existing approvals
@@ -11,24 +11,23 @@ of qualifying deselected-product installation approvals is optional.
 Installation approval is explicitly opt-in and requires a named target group. Native PowerShell
 `ShouldProcess` authorizes each WSUS write.
 
-The 2.0 runtime completed read-only real-catalogue acceptance under
-[issue #11](https://github.com/dpo007/WSUS-UpdateManager/issues/11). At the accepted
-pre-rebranding baseline, the three final WhatIf runs each evaluated 13,191
-updates. Default mode proposed no mutations; explicit retirement and combined
-retirement/AutoApprove proposed the same 1,100 unique declines, with three
-historical exclusions preserved. No live WSUS writes were attempted. The
-reported offline regression baseline was 292 passing tests in each PowerShell
-edition. This is evidence of policy behavior, not successful live writes or
-production deployment. Review the release status and migration procedure
-before authorizing any production use.
-
 The script manages update policy, not WSUS maintenance. It does not permanently
 delete update metadata, remove content, perform database maintenance or run
 cleanup tools. Declining an update does not guarantee immediate cleanup. Use
 native WSUS cleanup or a complementary maintenance tool separately.
 
-The original script was `wsus-approval.ps1` from
+For WSUS cleanup, database optimization and routine maintenance, our preferred
+companion tool is Austin Warren's
+[Optimize-WsusServer](https://github.com/awarre/Optimize-WsusServer). Run it
+separately from WSUS-UpdateManager and coordinate their schedules to avoid
+competing operations. It is a recommendation, not a dependency; review its
+options and safeguards before enabling maintenance actions.
+
+WSUS-UpdateManager originated from `wsus-approve.ps1` in
 [hkbakke/wsus-helpers](https://github.com/hkbakke/wsus-helpers).
+
+Review the migration procedure and run with `-WhatIf` before authorizing
+production use.
 
 ## Parameters
 
