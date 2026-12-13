@@ -536,6 +536,18 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             { Get-EffectivePolicy -Categories @('X64') -Languages @('en-us', ' ') } | Should -Throw
         }
 
+        It 'rejects invalid language code <Language>' -TestCases @(
+            @{ Language = 'en_US' },
+            @{ Language = 'xx-zz' },
+            @{ Language = 'en-gb-extra' },
+            @{ Language = 'all' }
+        ) {
+            param($Language)
+
+            { Get-EffectivePolicy -Categories @('X64') -Languages @($Language) } |
+                Should -Throw '*Unsupported AllowedLanguages value*'
+        }
+
         It 'rejects upgrade authorization without auto-approval' {
             { Get-EffectivePolicy -Categories @('X64') -Languages @() -Upgrades } | Should -Throw '*requires AutoApprove*'
         }
@@ -562,6 +574,16 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
                 -Arguments @('-AllowedCategories', $Category)
 
             $result.ExitCode | Should -Be 20
+            $result.Operations.Count | Should -Be 0
+        }
+
+        It 'reports code 20 for an invalid language before synchronization' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-AllowedLanguages', 'xx-zz')
+
+            $result.ExitCode | Should -Be 20
+            $result.Output | Should -Match 'Unsupported AllowedLanguages value'
             $result.Operations.Count | Should -Be 0
         }
 
@@ -1174,6 +1196,16 @@ namespace Microsoft.UpdateServices.Administration {
 '@
             }
 
+            if (-not ('Microsoft.UpdateServices.Administration.UpdateLanguage' -as [type])) {
+                Add-Type -TypeDefinition @'
+namespace Microsoft.UpdateServices.Administration {
+    public static class UpdateLanguage {
+        public const string All = "all";
+    }
+}
+'@
+            }
+
             function New-TestCategory {
                 param([guid]$Id, [string]$Type = 'Product', $Parent)
                 $category = [pscustomobject]@{ Id = $Id; Type = $Type; Parent = $Parent }
@@ -1199,6 +1231,7 @@ namespace Microsoft.UpdateServices.Administration {
                     [string]$Title = 'Ordinary update',
                     [string]$LegacyName = '',
                     $Children = @(),
+                    [object[]]$SupportedLanguages = @('en-us'),
                     $PublicationState = 'Published',
                     $Superseded = $false,
                     $Declined = $false
@@ -1217,14 +1250,33 @@ namespace Microsoft.UpdateServices.Administration {
                     Title = $Title
                     LegacyName = $LegacyName
                     Children = $Children
+                    SupportedLanguages = $null
+                    LanguageFailure = $null
+                    LanguageCalls = 0
+                    BundleCalls = 0
+                }
+                if ($null -ne $SupportedLanguages) {
+                    $languageCollection = New-Object System.Collections.Specialized.StringCollection
+                    foreach ($language in $SupportedLanguages) {
+                        $null = $languageCollection.Add([string]$language)
+                    }
+                    $update.SupportedLanguages = $languageCollection
                 }
                 $update | Add-Member ScriptMethod GetUpdateClassification { return $this.Classification }
                 $update | Add-Member ScriptMethod GetUpdateCategories { return ,$this.Products }
+                $update | Add-Member ScriptMethod GetSupportedUpdateLanguages {
+                    $this.LanguageCalls++
+                    if ($null -ne $this.LanguageFailure) {
+                        throw $this.LanguageFailure
+                    }
+                    return ,$this.SupportedLanguages
+                }
                 $update | Add-Member ScriptMethod GetRelatedUpdates {
                     param($Relationship)
                     if ($Relationship -ne 'UpdatesBundledByThisUpdate') {
                         throw 'Unexpected relationship'
                     }
+                    $this.BundleCalls++
                     return ,$this.Children
                 }
                 return $update
@@ -1413,6 +1465,160 @@ namespace Microsoft.UpdateServices.Administration {
             $finding = Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy
             $finding.Status | Should -Be 'Review'
             ($finding.Reasons -join ' ') | Should -Match 'lifecycle|publication state'
+        }
+
+        It 'matches supported language codes using generic and regional semantics' -TestCases @(
+            @{ Allowed = @('en'); Supported = @('en-us'); Expected = 'NoExclusion' },
+            @{ Allowed = @('en-us'); Supported = @('en'); Expected = 'NoExclusion' },
+            @{ Allowed = @('en-us'); Supported = @('en-us'); Expected = 'NoExclusion' },
+            @{ Allowed = @(' EN-US ', 'en-us'); Supported = @('EN-US'); Expected = 'NoExclusion' },
+            @{ Allowed = @('en-us'); Supported = @('en-gb'); Expected = 'Excluded' },
+            @{ Allowed = @('en'); Supported = @('fr-fr'); Expected = 'Excluded' }
+        ) {
+            param($Allowed, $Supported, $Expected)
+
+            $policy = Get-EffectivePolicy -Categories X64 -Languages $Allowed
+            $update = New-TestUpdate -Classification $security -Products $product `
+                -SupportedLanguages $Supported
+            (Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy).Status |
+                Should -Be $Expected
+        }
+
+        It 'preserves an update marked with the native all-languages value' {
+            $policy = Get-EffectivePolicy -Categories X64 -Languages @('en-us')
+            $update = New-TestUpdate -Classification $security -Products $product `
+                -SupportedLanguages @([Microsoft.UpdateServices.Administration.UpdateLanguage]::All)
+
+            $finding = Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy
+            $finding.Status | Should -Be 'NoExclusion'
+            ($finding.Reasons -join ' ') | Should -Match 'all languages'
+        }
+
+        It 'preserves a multilingual update that includes an allowed language' {
+            $policy = Get-EffectivePolicy -Categories X64 -Languages @('en-gb')
+            $update = New-TestUpdate -Classification $security -Products $product `
+                -SupportedLanguages @('fr-fr', 'en-gb')
+
+            (Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy).Status |
+                Should -Be 'NoExclusion'
+            $update.LanguageCalls | Should -Be 1
+        }
+
+        It 'reviews missing or ambiguous supported-language metadata: <Case>' -TestCases @(
+            @{ Case = 'missing collection'; Mode = 'null' },
+            @{ Case = 'empty collection'; Mode = 'empty' },
+            @{ Case = 'unrecognized language code'; Mode = 'invalid' },
+            @{ Case = 'unavailable API method'; Mode = 'unavailable' }
+        ) {
+            param($Mode)
+
+            $supportedLanguages = @('en-us')
+            if ($Mode -eq 'null') {
+                $supportedLanguages = $null
+            }
+            elseif ($Mode -eq 'empty') {
+                $supportedLanguages = @()
+            }
+            elseif ($Mode -eq 'invalid') {
+                $supportedLanguages = @('xx-zz')
+            }
+
+            $policy = Get-EffectivePolicy -Categories X64 -Languages @('en-us')
+            $update = New-TestUpdate -Classification $security -Products $product `
+                -SupportedLanguages $supportedLanguages
+            if ($Mode -eq 'unavailable') {
+                $update.PSObject.Methods.Remove('GetSupportedUpdateLanguages')
+            }
+
+            $finding = Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy
+            $finding.Status | Should -Be 'Review'
+            ($finding.Reasons -join ' ') | Should -Match 'language metadata'
+        }
+
+        It 'reviews a missing language object and propagates systemic language-read failures' {
+            $policy = Get-EffectivePolicy -Categories X64 -Languages @('en-us')
+            $update = New-TestUpdate -Classification $security -Products $product
+            $update.LanguageFailure = [Microsoft.UpdateServices.Administration.WsusObjectNotFoundException]::new(
+                'Fixture language object missing'
+            )
+
+            $finding = Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy
+            $finding.Status | Should -Be 'Review'
+            ($finding.Reasons -join ' ') | Should -Match 'Fixture language object missing'
+
+            $update.LanguageFailure = [System.UnauthorizedAccessException]::new('Fixture language access denied')
+            {
+                Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy
+            } | Should -Throw '*Fixture language access denied*'
+        }
+
+        It 'bypasses language metadata reads for unrestricted configuration' {
+            $policy = Get-EffectivePolicy -Categories X64 -Languages @()
+            $update = New-TestUpdate -Classification $security -Products $product
+            $update.PSObject.Methods.Remove('GetSupportedUpdateLanguages')
+
+            $finding = Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy
+            $finding.Status | Should -Be 'NoExclusion'
+            $update.LanguageCalls | Should -Be 0
+        }
+
+        It 'does not let language matches bypass subscription, category or lifecycle findings' {
+            $policy = Get-EffectivePolicy -Categories X64 -Languages @('en-us')
+            $subscriptionMismatch = New-TestUpdate -Classification $otherClassification `
+                -Products $otherProduct -SupportedLanguages @('en-us')
+            $subscriptionFinding = Get-UpdatePolicyFinding -Update $subscriptionMismatch `
+                -Selection $selection -Policy $policy
+            $subscriptionFinding.Status | Should -Be 'Excluded'
+            ($subscriptionFinding.Reasons -join ' ') | Should -Match 'Classification is not selected'
+
+            $categoryMismatch = New-TestUpdate -Classification $security -Products $product `
+                -Title 'Security Update for Windows 11 for x86-based Systems (KB1234567)' `
+                -SupportedLanguages @('en-us')
+            $categoryFinding = Get-UpdatePolicyFinding -Update $categoryMismatch `
+                -Selection $selection -Policy $policy
+            $categoryFinding.Status | Should -Be 'Excluded'
+            ($categoryFinding.Reasons -join ' ') | Should -Match 'OS host architecture X86 is not allowed'
+
+            $expired = New-TestUpdate -Classification $otherClassification -Products $otherProduct `
+                -PublicationState 'Expired' -SupportedLanguages @('fr-fr')
+            $lifecycleFinding = Get-UpdatePolicyFinding -Update $expired -Selection $selection -Policy $policy
+            $lifecycleFinding.Status | Should -Be 'Review'
+            ($lifecycleFinding.Reasons -join ' ') | Should -Match 'expired'
+            $expired.LanguageCalls | Should -Be 0
+
+            $unresolvedSubscription = New-TestUpdate -Classification $null -Products $product `
+                -Children @('child') -SupportedLanguages @('fr-fr')
+            $uncertainFinding = Get-UpdatePolicyFinding -Update $unresolvedSubscription `
+                -Selection $selection -Policy $policy
+            $uncertainFinding.Status | Should -Be 'Review'
+            $unresolvedSubscription.BundleCalls | Should -Be 0
+        }
+
+        It 'preserves language exclusions for bundled or unresolved updates without duplicate bundle reads' -TestCases @(
+            @{ Case = 'bundle with children'; Children = @('child'); Expected = 'Review' },
+            @{ Case = 'unavailable bundle'; Children = $null; Expected = 'Review' },
+            @{ Case = 'empty bundle'; Children = @(); Expected = 'Excluded' }
+        ) {
+            param($Children, $Expected)
+
+            $policy = Get-EffectivePolicy -Categories X64 -Languages @('en-us')
+            $update = New-TestUpdate -Classification $security -Products $product `
+                -Children $Children -SupportedLanguages @('fr-fr')
+
+            (Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy).Status |
+                Should -Be $Expected
+            $update.BundleCalls | Should -Be 1
+        }
+
+        It 'does not repeat bundle reads when category filtering already protects a bundle' {
+            $policy = Get-EffectivePolicy -Categories X64 -Languages @('en-us')
+            $update = New-TestUpdate -Classification $security -Products $product `
+                -Title 'Security Update for Windows 11 for x86-based Systems (KB1234567)' `
+                -Children @('child') -SupportedLanguages @('fr-fr')
+
+            (Get-UpdatePolicyFinding -Update $update -Selection $selection -Policy $policy).Status |
+                Should -Be 'Review'
+            $update.BundleCalls | Should -Be 1
         }
 
         It 'checks independent Preview and Beta permissions: <Title> with <Categories>' -TestCases @(
