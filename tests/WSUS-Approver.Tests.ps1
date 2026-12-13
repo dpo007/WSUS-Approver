@@ -2107,3 +2107,1032 @@ Describe 'Category eligibility' {
         $finding.Reasons | Should -Contain 'No verified supported host architecture is allowed.'
     }
 }
+
+Describe 'WSUS lifecycle and replacement safety' {
+    BeforeAll {
+        if (-not ('Microsoft.UpdateServices.Administration.WsusObjectNotFoundException' -as [type])) {
+            Add-Type -TypeDefinition @'
+namespace Microsoft.UpdateServices.Administration {
+    public class WsusObjectNotFoundException : System.Exception {
+        public WsusObjectNotFoundException(string message) : base(message) { }
+        public WsusObjectNotFoundException(string message, System.Exception cause) : base(message, cause) { }
+    }
+}
+'@
+        }
+
+        $script:lifecycleUpdateId = [guid]'70000000-0000-0000-0000-000000000001'
+        $script:lifecycleReplacementId = [guid]'70000000-0000-0000-0000-000000000002'
+        $script:lifecycleClientId = [guid]'70000000-0000-0000-0000-000000000003'
+        $script:lifecycleGroupId = [guid]'70000000-0000-0000-0000-000000000004'
+        $script:lifecycleOtherGroupId = [guid]'70000000-0000-0000-0000-000000000005'
+        $script:lifecycleEvaluationTime = [datetime]::Parse('2026-12-01T12:00:00Z').ToUniversalTime()
+        $script:lifecycleFreshnessCutoff = [datetime]::Parse('2026-11-30T12:00:00Z').ToUniversalTime()
+        $script:lifecycleReportTime = [datetime]::Parse('2026-12-01T10:00:00Z').ToUniversalTime()
+
+        function New-TestLifecycleUpdate {
+            param (
+                [guid]$UpdateId = $script:lifecycleUpdateId,
+                [int]$RevisionNumber = 1,
+                [string]$PublicationState = 'Published',
+                $IsDeclined = $false,
+                $IsSuperseded = $false,
+                $IsLatestRevision = $true,
+                [object[]]$RelatedUpdates = @()
+            )
+
+            $update = [pscustomobject]@{
+                Id = [pscustomobject]@{
+                    UpdateId = $UpdateId
+                    RevisionNumber = $RevisionNumber
+                }
+                IsLatestRevision = $IsLatestRevision
+                PublicationState = $PublicationState
+                IsDeclined = $IsDeclined
+                IsSuperseded = $IsSuperseded
+                RelatedUpdates = $RelatedUpdates
+                RelationshipCalls = @()
+            }
+            $update | Add-Member ScriptMethod GetRelatedUpdates {
+                param($Relationship)
+
+                $this.RelationshipCalls += [string]$Relationship
+                if ($Relationship -ne 'UpdatesThatSupersedeThisUpdate') {
+                    throw ('Unexpected relationship direction: {0}' -f $Relationship)
+                }
+
+                return ,$this.RelatedUpdates
+            }
+            return $update
+        }
+
+        function New-TestLifecycleReport {
+            param (
+                [guid]$ComputerTargetId = $script:lifecycleClientId,
+                [string]$InstallationState = 'NotInstalled',
+                [string]$EffectiveApprovalAction = 'NotApproved',
+                $EffectiveApprovalGroupId = [guid]::Empty,
+                [datetime]$LastReportedStatusTime = $script:lifecycleReportTime,
+                [guid[]]$ComputerTargetGroupIds = @($script:lifecycleGroupId)
+            )
+
+            return [pscustomobject]@{
+                ComputerTargetId = $ComputerTargetId
+                LastReportedStatusTime = $LastReportedStatusTime
+                ComputerTargetGroupIds = $ComputerTargetGroupIds
+                InstallationState = $InstallationState
+                EffectiveApprovalAction = $EffectiveApprovalAction
+                EffectiveApprovalGroupId = $EffectiveApprovalGroupId
+            }
+        }
+
+        function New-TestLifecycleApproval {
+            param (
+                $RevisionIdentity,
+                [guid]$GroupId = $script:lifecycleGroupId,
+                [string]$Action = 'Install',
+                [string]$State = 'Active',
+                [bool]$IsOptional = $false
+            )
+
+            return [pscustomobject]@{
+                RevisionIdentity = $RevisionIdentity
+                ComputerTargetGroupId = $GroupId
+                Action = $Action
+                State = $State
+                IsOptional = $IsOptional
+            }
+        }
+
+        function New-TestLifecycleMetadata {
+            param (
+                [guid]$UpdateId = $script:lifecycleUpdateId,
+                [int]$RevisionNumber = 1,
+                [string]$PublicationState = 'Published',
+                $IsDeclined = $false,
+                $IsSuperseded = $false,
+                $IsLatestRevision = $true,
+                [object[]]$SupersedingUpdates = @(),
+                [object[]]$Issues = @(),
+                $MissingObject = $null
+            )
+
+            return [pscustomobject]@{
+                Identity = [pscustomobject]@{
+                    UpdateId = $UpdateId
+                    RevisionNumber = $RevisionNumber
+                }
+                IsLatestRevision = $IsLatestRevision
+                PublicationState = $PublicationState
+                IsDeclined = $IsDeclined
+                IsSuperseded = $IsSuperseded
+                SupersedingUpdates = $SupersedingUpdates
+                Issues = $Issues
+                MissingObject = $MissingObject
+            }
+        }
+
+        function New-TestLifecycleEvidence {
+            param (
+                [object[]]$Reports,
+                [object[]]$ApprovalRecords = @(),
+                [bool]$Complete = $true,
+                $RevisionIdentity = [pscustomobject]@{
+                    UpdateId = $script:lifecycleUpdateId
+                    RevisionNumber = 1
+                },
+                [object[]]$Issues = @()
+            )
+
+            return [pscustomobject]@{
+                Complete = $Complete
+                RevisionIdentity = $RevisionIdentity
+                Reports = $Reports
+                ApprovalRecords = $ApprovalRecords
+                Issues = $Issues
+            }
+        }
+
+        function New-TestReplacementEvaluation {
+            param (
+                [guid]$UpdateId = $script:lifecycleReplacementId,
+                [int]$RevisionNumber = 3,
+                [object[]]$Reports,
+                [object[]]$ApprovalRecords,
+                [string]$PolicyStatus = 'Eligible',
+                [string]$PublicationState = 'Published',
+                $IsDeclined = $false,
+                $IsLatestRevision = $true,
+                [bool]$ClientEvidenceComplete = $true,
+                [object[]]$Issues = @()
+            )
+
+            return [pscustomobject]@{
+                Metadata = New-TestLifecycleMetadata -UpdateId $UpdateId -RevisionNumber $RevisionNumber `
+                    -PublicationState $PublicationState -IsDeclined $IsDeclined -IsLatestRevision $IsLatestRevision
+                PolicyFinding = [pscustomobject]@{
+                    Status = $PolicyStatus
+                    Reasons = @('Fixture subscription and category result.')
+                }
+                ClientEvidence = New-TestLifecycleEvidence -Reports $Reports -ApprovalRecords $ApprovalRecords `
+                    -Complete $ClientEvidenceComplete -RevisionIdentity ([pscustomobject]@{
+                        UpdateId = $UpdateId
+                        RevisionNumber = $RevisionNumber
+                    }) -Issues $Issues
+            }
+        }
+
+        function New-TestCoveredReplacement {
+            param (
+                [guid]$UpdateId = $script:lifecycleReplacementId,
+                [int]$RevisionNumber = 3,
+                [guid]$ComputerTargetId = $script:lifecycleClientId,
+                [guid[]]$ComputerTargetGroupIds = @($script:lifecycleGroupId),
+                [string]$InstallationState = 'Installed',
+                [string]$EffectiveApprovalAction = 'Install',
+                [guid]$EffectiveApprovalGroupId = $script:lifecycleGroupId,
+                [guid]$ApprovalGroupId = $script:lifecycleGroupId,
+                [string]$ApprovalState = 'Active',
+                [bool]$IsOptional = $false,
+                [string]$PolicyStatus = 'Eligible',
+                [string]$PublicationState = 'Published',
+                [bool]$IsDeclined = $false,
+                [bool]$IsLatestRevision = $true,
+                [datetime]$LastReportedStatusTime = $script:lifecycleReportTime
+            )
+
+            $identity = [pscustomobject]@{
+                UpdateId = $UpdateId
+                RevisionNumber = $RevisionNumber
+            }
+            $report = New-TestLifecycleReport -ComputerTargetId $ComputerTargetId `
+                -ComputerTargetGroupIds $ComputerTargetGroupIds -InstallationState $InstallationState `
+                -EffectiveApprovalAction $EffectiveApprovalAction `
+                -EffectiveApprovalGroupId $EffectiveApprovalGroupId -LastReportedStatusTime $LastReportedStatusTime
+            $approval = New-TestLifecycleApproval -RevisionIdentity $identity -GroupId $ApprovalGroupId `
+                -State $ApprovalState -IsOptional:$IsOptional
+
+            return New-TestReplacementEvaluation -UpdateId $UpdateId -RevisionNumber $RevisionNumber `
+                -Reports @($report) -ApprovalRecords @($approval) -PolicyStatus $PolicyStatus `
+                -PublicationState $PublicationState -IsDeclined $IsDeclined -IsLatestRevision $IsLatestRevision
+        }
+
+        function New-TestSupersedenceGraph {
+            param (
+                [Parameter(Mandatory = $true)]
+                $OriginalEvidence,
+                [object[]]$ReplacementEvaluations = @(),
+                [bool]$Complete = $true,
+                [bool]$IsSuperseded = $true
+            )
+
+            $nodes = @($ReplacementEvaluations | ForEach-Object {
+                [pscustomobject]@{
+                    Identity = $_.Metadata.Identity
+                    Metadata = $_.Metadata
+                    ParentRevision = '{0}:{1}' -f
+                        $OriginalEvidence.RevisionIdentity.UpdateId,
+                        $OriginalEvidence.RevisionIdentity.RevisionNumber
+                }
+            })
+
+            return [pscustomobject]@{
+                Complete = $Complete
+                Root = [pscustomobject]@{
+                    Identity = $OriginalEvidence.RevisionIdentity
+                    IsSuperseded = $IsSuperseded
+                }
+                Nodes = $nodes
+            }
+        }
+
+        function New-TestVerifiedCoverageFinding {
+            param (
+                [guid]$ReplacementId = $script:lifecycleReplacementId,
+                [int]$RevisionNumber = 3
+            )
+
+            $revisionKey = '{0}:{1}' -f $ReplacementId, $RevisionNumber
+            $identity = [pscustomobject]@{
+                UpdateId = $ReplacementId
+                RevisionNumber = $RevisionNumber
+            }
+
+            return [pscustomobject]@{
+                Status = 'Verified'
+                ReplacementCoverageRequested = $true
+                ReplacementCoverageVerified = $true
+                Evidence = @{
+                    SupersedenceGraphComplete = $true
+                    SupersedenceGraphRootIdentity = [pscustomobject]@{
+                        UpdateId = $script:lifecycleUpdateId
+                        RevisionNumber = 1
+                    }
+                    SupersedingRevisionKeys = @($revisionKey)
+                    ReplacementRevisionIdentities = @($identity)
+                    ClientAssessments = @(
+                        [pscustomobject]@{
+                            ReplacementCoverageRequired = $true
+                            CoveringReplacementRevisions = @($revisionKey)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    It 'uses the WSUS relationship that finds updates superseding the current update and de-duplicates repeated revisions' {
+        $replacement = New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId `
+            -RevisionNumber 3 -IsSuperseded $false
+        $update = New-TestLifecycleUpdate -IsSuperseded $true -RelatedUpdates @($replacement, $replacement)
+
+        $metadata = Get-WsusUpdateLifecycleMetadata -Update $update
+
+        $update.RelationshipCalls | Should -Be 'UpdatesThatSupersedeThisUpdate'
+        $metadata.SupersedingUpdates.Count | Should -Be 1
+        $metadata.DuplicateRelationshipCount | Should -Be 1
+        $metadata.Issues | Should -BeNullOrEmpty
+    }
+
+    It 'traverses a supersedence chain once and records exact revisions' {
+        $latest = New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 3
+        $middle = New-TestLifecycleUpdate -UpdateId ([guid]'70000000-0000-0000-0000-000000000006') `
+            -RevisionNumber 2 -IsSuperseded $true -RelatedUpdates @($latest)
+        $root = New-TestLifecycleUpdate -IsSuperseded $true -RelatedUpdates @($middle)
+
+        $graph = Get-WsusSupersedenceGraph -Update $root
+
+        $graph.Complete | Should -BeTrue
+        $graph.Nodes.Count | Should -Be 2
+        $graph.Nodes.Identity.RevisionNumber | Should -Be @(2, 3)
+        $graph.CycleDetected | Should -BeFalse
+    }
+
+    It 'detects a supersedence cycle without recursing indefinitely' {
+        $first = New-TestLifecycleUpdate -IsSuperseded $true
+        $second = New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 3 -IsSuperseded $true
+        $first.RelatedUpdates = @($second)
+        $second.RelatedUpdates = @($first)
+
+        $graph = Get-WsusSupersedenceGraph -Update $first
+
+        $graph.CycleDetected | Should -BeTrue
+        $graph.Complete | Should -BeFalse
+        $graph.Issues | Should -Contain ('A supersedence cycle was detected at revision {0}:1.' -f $script:lifecycleUpdateId)
+    }
+
+    It 'bounds queued supersedence relationships and marks truncated traversal unresolved' {
+        $first = New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 3
+        $secondId = [guid]'70000000-0000-0000-0000-000000000013'
+        $second = New-TestLifecycleUpdate -UpdateId $secondId -RevisionNumber 4
+        $root = New-TestLifecycleUpdate -IsSuperseded $true -RelatedUpdates @($first, $second)
+
+        $graph = Get-WsusSupersedenceGraph -Update $root -MaximumUpdates 1
+
+        $graph.Nodes.Count | Should -Be 1
+        $graph.TraversalLimitReached | Should -BeTrue
+        $graph.Complete | Should -BeFalse
+    }
+
+    It 'marks contradictory, stale, and unresolved relationship evidence rather than treating it as deployable' {
+        $staleReplacement = New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId `
+            -RevisionNumber 2 -IsLatestRevision $false
+        $update = New-TestLifecycleUpdate -RelatedUpdates @($staleReplacement)
+        $metadata = Get-WsusUpdateLifecycleMetadata -Update $update
+
+        $metadata.Issues | Should -Contain 'Superseding relationship 70000000-0000-0000-0000-000000000002:2 does not identify a confirmed latest revision.'
+        $metadata.Issues | Should -Contain 'WSUS returned superseding relationships for an update not marked superseded.'
+
+        $missingReplacement = New-TestLifecycleUpdate -IsSuperseded $true
+        $missingMetadata = Get-WsusUpdateLifecycleMetadata -Update $missingReplacement
+        $missingMetadata.Issues | Should -Contain 'WSUS marks the update superseded but no superseding relationship was resolved.'
+    }
+
+    It 'converts a missing WSUS relationship object to unresolved evidence and propagates transport failures' {
+        $missingUpdate = New-TestLifecycleUpdate -IsSuperseded $true
+        $missingUpdate | Add-Member NoteProperty ReadFailure (
+            [Microsoft.UpdateServices.Administration.WsusObjectNotFoundException]::new('Fixture revision disappeared')
+        )
+        $missingUpdate | Add-Member ScriptMethod GetRelatedUpdates { throw $this.ReadFailure } -Force
+
+        $metadata = Get-WsusUpdateLifecycleMetadata -Update $missingUpdate
+        $metadata.MissingObject.Read | Should -Be 'updates that supersede this update'
+        $metadata.MissingObject.Message | Should -Be 'Fixture revision disappeared'
+
+        $missingUpdate.ReadFailure = [System.Net.WebException]::new('Fixture connection failed')
+        { Get-WsusUpdateLifecycleMetadata -Update $missingUpdate } | Should -Throw '*Fixture connection failed*'
+    }
+
+    It 'distinguishes confirmed expiration already declined by WSUS from inconsistent expiration metadata' {
+        $expired = New-TestLifecycleMetadata -PublicationState 'Expired' -IsDeclined $true
+        $alreadyDeclined = Get-WsusUpdateLifecycleFinding -Metadata $expired -ApprovalEvidenceComplete $true
+        $inconsistent = Get-WsusUpdateLifecycleFinding -Metadata (
+            New-TestLifecycleMetadata -PublicationState 'Expired' -IsDeclined $false
+        ) -ApprovalEvidenceComplete $true
+
+        $alreadyDeclined.LifecycleState | Should -Be 'Expired'
+        $alreadyDeclined.AlreadyDeclined | Should -BeTrue
+        $alreadyDeclined.RetirementCandidate | Should -BeFalse
+        $alreadyDeclined.MutationAuthorized | Should -BeFalse
+        $alreadyDeclined.Reasons | Should -Contain 'WSUS reports an expired update and has already declined it; do not recommend another decline or restoration.'
+        $inconsistent.LifecycleState | Should -Be 'Unresolved'
+        $inconsistent.RequiresPreservation | Should -BeTrue
+    }
+
+    It 'retains supersedence evidence when expiration and supersedence occur together' {
+        $replacement = New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 3
+        $expired = New-TestLifecycleUpdate -PublicationState 'Expired' -IsDeclined $true `
+            -IsSuperseded $true -RelatedUpdates @($replacement)
+        $metadata = Get-WsusUpdateLifecycleMetadata -Update $expired
+        $finding = Get-WsusUpdateLifecycleFinding -Metadata $metadata -ApprovalEvidenceComplete $true
+
+        $finding.LifecycleState | Should -Be 'Expired'
+        $finding.Evidence.Metadata.IsSuperseded | Should -BeTrue
+        $finding.Evidence.Metadata.SupersedingUpdates[0].Id.UpdateId | Should -Be $script:lifecycleReplacementId
+        $finding.Reasons | Should -Contain 'The expired update is also marked superseded; supersedence does not override expiration or authorize retirement.'
+        $finding.RetirementCandidate | Should -BeFalse
+    }
+
+    It 'preserves diagnostic evidence when expired state conflicts with approval records' {
+        $expired = New-TestLifecycleMetadata -PublicationState 'Expired' -IsDeclined $true
+        $approval = New-TestLifecycleApproval -RevisionIdentity $expired.Identity
+        $finding = Get-WsusUpdateLifecycleFinding -Metadata $expired -ApprovalRecords @($approval) `
+            -ApprovalEvidenceComplete $true
+
+        $finding.LifecycleState | Should -Be 'Unresolved'
+        $finding.Evidence.ApprovalRecords.Count | Should -Be 1
+        $finding.Reasons | Should -Contain 'Expired publication state conflicts with declined state or revision-specific approval records; preserve for review.'
+    }
+
+    It 'does not confirm an expired update as already declined when approval evidence was not acquired' {
+        $finding = Get-WsusUpdateLifecycleFinding -Metadata (
+            New-TestLifecycleMetadata -PublicationState 'Expired' -IsDeclined $true
+        )
+
+        $finding.LifecycleState | Should -Be 'Unresolved'
+        $finding.AlreadyDeclined | Should -BeFalse
+        $finding.RetirementCandidate | Should -BeFalse
+        $finding.Reasons | Should -Contain 'Expired publication state is confirmed, but revision-specific approval evidence is incomplete; preserve for review.'
+    }
+
+    It 'does not treat unknown publication state as an active update or restore a previously declined update' {
+        $unknown = Get-WsusUpdateLifecycleFinding -Metadata (
+            New-TestLifecycleMetadata -PublicationState 'Unknown' -IsDeclined $false
+        )
+        $declined = Get-WsusUpdateLifecycleFinding -Metadata (
+            New-TestLifecycleMetadata -PublicationState 'Published' -IsDeclined $true
+        )
+
+        $unknown.LifecycleState | Should -Be 'Unresolved'
+        $unknown.RequiresPreservation | Should -BeTrue
+        $declined.LifecycleState | Should -Be 'PreviouslyDeclined'
+        $declined.AlreadyDeclined | Should -BeTrue
+        $declined.RetirementCandidate | Should -BeFalse
+    }
+
+    It 'requires explicit UTC evaluation time and freshness cutoff and never treats an empty report as no client need' {
+        $empty = New-TestLifecycleEvidence -Reports @()
+        $withoutCutoff = Get-WsusClientCoverageFinding -OriginalEvidence $empty `
+            -EvaluationTime $script:lifecycleEvaluationTime -RequireReplacementCoverage
+        $emptyResult = Get-WsusClientCoverageFinding -OriginalEvidence (
+            New-TestLifecycleEvidence -Reports @()
+        ) -EvaluationTime $script:lifecycleEvaluationTime -FreshnessCutoff $script:lifecycleFreshnessCutoff
+
+        $withoutCutoff.Status | Should -Be 'Unresolved'
+        $withoutCutoff.Reasons | Should -Contain 'A valid explicit UTC report-freshness cutoff is required; no default age is assumed.'
+        $emptyResult.Status | Should -Be 'Unresolved'
+        $emptyResult.Reasons | Should -Contain 'No client reports were returned; an empty report does not prove that no client needs the update.'
+    }
+
+    It 'preserves stale, never-reported, and future-dated client reports' -TestCases @(
+        @{ Case = 'stale'; ReportTime = [datetime]::Parse('2026-11-01T00:00:00Z').ToUniversalTime() },
+        @{ Case = 'never reported'; ReportTime = [datetime]::MinValue },
+        @{ Case = 'future dated'; ReportTime = [datetime]::Parse('2026-12-02T00:00:00Z').ToUniversalTime() }
+    ) {
+        param($ReportTime)
+
+        $evidence = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -LastReportedStatusTime $ReportTime)
+        )
+        $finding = Get-WsusClientCoverageFinding -OriginalEvidence $evidence `
+            -EvaluationTime $script:lifecycleEvaluationTime -FreshnessCutoff $script:lifecycleFreshnessCutoff
+
+        $finding.Status | Should -Be 'Unresolved'
+        $finding.RequiresPreservation | Should -BeTrue
+    }
+
+    It 'preserves an original update still needed by a client even when no replacement is assessed' -TestCases @(
+        @{ State = 'NotInstalled' },
+        @{ State = 'Downloaded' },
+        @{ State = 'Failed' },
+        @{ State = 'InstalledPendingReboot' }
+    ) {
+        param($State)
+
+        $evidence = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState $State)
+        )
+        $finding = Get-WsusClientCoverageFinding -OriginalEvidence $evidence `
+            -EvaluationTime $script:lifecycleEvaluationTime -FreshnessCutoff $script:lifecycleFreshnessCutoff
+
+        $finding.Status | Should -Be 'Preserve'
+        $finding.RequiresPreservation | Should -BeTrue
+        if ($State -eq 'InstalledPendingReboot') {
+            ($finding.Reasons -join ' ') | Should -Match 'original update pending reboot'
+        }
+        else {
+            ($finding.Reasons -join ' ') | Should -Match ('Client {0} still needs the original update \(reported state: {1}\)' -f
+                $script:lifecycleClientId, $State)
+        }
+    }
+
+    It 'treats unknown and unrecognized original installation states as unresolved' -TestCases @(
+        @{ State = 'Unknown' },
+        @{ State = 'UnexpectedState' }
+    ) {
+        param($State)
+
+        $evidence = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState $State)
+        )
+        $finding = Get-WsusClientCoverageFinding -OriginalEvidence $evidence `
+            -EvaluationTime $script:lifecycleEvaluationTime -FreshnessCutoff $script:lifecycleFreshnessCutoff
+
+        $finding.Status | Should -Be 'Unresolved'
+        $finding.RequiresPreservation | Should -BeTrue
+    }
+
+    It 'accepts a complete replacement only when each client has installed it under an effective current install approval' {
+        $original = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState 'NotInstalled')
+        )
+        $replacement = New-TestCoveredReplacement
+        $finding = Get-WsusClientCoverageFinding -OriginalEvidence $original `
+            -ReplacementEvaluations @($replacement) `
+            -SupersedenceGraph (New-TestSupersedenceGraph -OriginalEvidence $original `
+                -ReplacementEvaluations @($replacement)) `
+            -EvaluationTime $script:lifecycleEvaluationTime `
+            -FreshnessCutoff $script:lifecycleFreshnessCutoff -RequireReplacementCoverage
+
+        $finding.Status | Should -Be 'Verified'
+        $finding.ReplacementCoverageVerified | Should -BeTrue
+        $finding.Evidence.ClientAssessments[0].CoveringReplacementRevisions |
+            Should -Contain ('{0}:3' -f $script:lifecycleReplacementId)
+    }
+
+    It 'allows multiple individually valid replacements to collectively cover different clients' {
+        $secondClientId = [guid]'70000000-0000-0000-0000-000000000007'
+        $original = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -ComputerTargetId $script:lifecycleClientId -InstallationState 'NotInstalled'),
+            (New-TestLifecycleReport -ComputerTargetId $secondClientId -InstallationState 'NotInstalled')
+        )
+        $firstId = $script:lifecycleReplacementId
+        $secondId = [guid]'70000000-0000-0000-0000-000000000008'
+        $firstIdentity = [pscustomobject]@{ UpdateId = $firstId; RevisionNumber = 3 }
+        $secondIdentity = [pscustomobject]@{ UpdateId = $secondId; RevisionNumber = 4 }
+        $first = New-TestReplacementEvaluation -UpdateId $firstId -RevisionNumber 3 `
+            -Reports @(
+                (New-TestLifecycleReport -ComputerTargetId $script:lifecycleClientId -InstallationState 'Installed' `
+                    -EffectiveApprovalAction 'Install' -EffectiveApprovalGroupId $script:lifecycleGroupId),
+                (New-TestLifecycleReport -ComputerTargetId $secondClientId -InstallationState 'NotApplicable')
+            ) -ApprovalRecords @(
+                (New-TestLifecycleApproval -RevisionIdentity $firstIdentity)
+            )
+        $second = New-TestReplacementEvaluation -UpdateId $secondId -RevisionNumber 4 `
+            -Reports @(
+                (New-TestLifecycleReport -ComputerTargetId $script:lifecycleClientId -InstallationState 'NotApplicable'),
+                (New-TestLifecycleReport -ComputerTargetId $secondClientId -InstallationState 'Installed' `
+                    -EffectiveApprovalAction 'Install' -EffectiveApprovalGroupId $script:lifecycleGroupId)
+            ) -ApprovalRecords @(
+                (New-TestLifecycleApproval -RevisionIdentity $secondIdentity)
+            )
+
+        $finding = Get-WsusClientCoverageFinding -OriginalEvidence $original `
+            -ReplacementEvaluations @($first, $second) `
+            -SupersedenceGraph (New-TestSupersedenceGraph -OriginalEvidence $original `
+                -ReplacementEvaluations @($first, $second)) `
+            -EvaluationTime $script:lifecycleEvaluationTime `
+            -FreshnessCutoff $script:lifecycleFreshnessCutoff -RequireReplacementCoverage
+
+        $finding.Status | Should -Be 'Verified'
+        $finding.Evidence.ClientAssessments.Count | Should -Be 2
+        $finding.Evidence.ClientAssessments[0].CoveringReplacementRevisions.Count | Should -Be 1
+        $finding.Evidence.ClientAssessments[1].CoveringReplacementRevisions.Count | Should -Be 1
+    }
+
+    It 'does not count missing, partial, unrelated-group, optional, pending, stale-revision, or unapproved replacement coverage' -TestCases @(
+        @{ Case = 'unapproved'; EffectiveAction = 'NotApproved'; EffectiveGroup = [guid]::Empty; ApprovalGroup = [guid]'60000000-0000-0000-0000-000000000006'; ApprovalState = 'Active'; Optional = $false; Revision = 3 },
+        @{ Case = 'unrelated group'; EffectiveAction = 'Install'; EffectiveGroup = [guid]'60000000-0000-0000-0000-000000000009'; ApprovalGroup = [guid]'60000000-0000-0000-0000-000000000006'; ApprovalState = 'Active'; Optional = $false; Revision = 3 },
+        @{ Case = 'optional'; EffectiveAction = 'Install'; EffectiveGroup = [guid]'60000000-0000-0000-0000-000000000006'; ApprovalGroup = [guid]'60000000-0000-0000-0000-000000000006'; ApprovalState = 'Active'; Optional = $true; Revision = 3 },
+        @{ Case = 'pending approval'; EffectiveAction = 'Install'; EffectiveGroup = [guid]'60000000-0000-0000-0000-000000000006'; ApprovalGroup = [guid]'60000000-0000-0000-0000-000000000006'; ApprovalState = 'Pending'; Optional = $false; Revision = 3 },
+        @{ Case = 'wrong revision'; EffectiveAction = 'Install'; EffectiveGroup = [guid]'60000000-0000-0000-0000-000000000006'; ApprovalGroup = [guid]'60000000-0000-0000-0000-000000000006'; ApprovalState = 'Active'; Optional = $false; Revision = 2 }
+    ) {
+        param($EffectiveAction, $EffectiveGroup, $ApprovalGroup, $ApprovalState, $Optional, $Revision)
+
+        $original = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState 'NotInstalled')
+        )
+        $replacement = New-TestCoveredReplacement -EffectiveApprovalAction $EffectiveAction `
+            -EffectiveApprovalGroupId $EffectiveGroup -ApprovalGroupId $ApprovalGroup `
+            -ApprovalState $ApprovalState -IsOptional:$Optional -RevisionNumber 3
+        if ($Revision -ne 3) {
+            $replacement.ClientEvidence.ApprovalRecords[0].RevisionIdentity.RevisionNumber = $Revision
+        }
+
+        $finding = Get-WsusClientCoverageFinding -OriginalEvidence $original `
+            -ReplacementEvaluations @($replacement) `
+            -SupersedenceGraph (New-TestSupersedenceGraph -OriginalEvidence $original `
+                -ReplacementEvaluations @($replacement)) `
+            -EvaluationTime $script:lifecycleEvaluationTime `
+            -FreshnessCutoff $script:lifecycleFreshnessCutoff -RequireReplacementCoverage
+
+        $finding.Status | Should -Be 'Preserve'
+        $finding.ReplacementCoverageVerified | Should -BeFalse
+    }
+
+    It 'does not use an expired, declined, non-latest, or policy-ineligible replacement' -TestCases @(
+        @{ Case = 'expired'; State = 'Expired'; Declined = $true; Latest = $true; Policy = 'Eligible' },
+        @{ Case = 'declined'; State = 'Published'; Declined = $true; Latest = $true; Policy = 'Eligible' },
+        @{ Case = 'stale revision'; State = 'Published'; Declined = $false; Latest = $false; Policy = 'Eligible' },
+        @{ Case = 'subscription/category mismatch'; State = 'Published'; Declined = $false; Latest = $true; Policy = 'Ineligible' },
+        @{ Case = 'indeterminate replacement policy'; State = 'Published'; Declined = $false; Latest = $true; Policy = 'Indeterminate' }
+    ) {
+        param($State, $Declined, $Latest, $Policy)
+
+        $original = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState 'NotInstalled')
+        )
+        $replacement = New-TestCoveredReplacement -PublicationState $State -IsDeclined $Declined `
+            -IsLatestRevision $Latest -PolicyStatus $Policy
+        $finding = Get-WsusClientCoverageFinding -OriginalEvidence $original `
+            -ReplacementEvaluations @($replacement) `
+            -SupersedenceGraph (New-TestSupersedenceGraph -OriginalEvidence $original `
+                -ReplacementEvaluations @($replacement)) `
+            -EvaluationTime $script:lifecycleEvaluationTime `
+            -FreshnessCutoff $script:lifecycleFreshnessCutoff -RequireReplacementCoverage
+
+        $finding.Status | Should -Be 'Preserve'
+        $finding.ReplacementCoverageVerified | Should -BeFalse
+    }
+
+    It 'does not let an earlier policy mismatch bypass client-need preservation' {
+        $policy = New-PolicyFinding -Status 'Ineligible' -Reasons @('Architecture mismatch.') -Evidence @{}
+        $clientEvidence = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState 'NotInstalled')
+        )
+        $coverage = Get-WsusClientCoverageFinding -OriginalEvidence $clientEvidence `
+            -EvaluationTime $script:lifecycleEvaluationTime -FreshnessCutoff $script:lifecycleFreshnessCutoff
+        $lifecycle = Get-WsusUpdateLifecycleFinding -Metadata (
+            New-TestLifecycleMetadata -IsSuperseded $false
+        ) -ClientCoverageFinding $coverage
+        $finding = Get-UpdatePolicyLifecycleFinding -PolicyFinding $policy -LifecycleFinding $lifecycle
+
+        $finding.PolicyStatus | Should -Be 'Ineligible'
+        $finding.RequiresPreservation | Should -BeTrue
+        $finding.MutationAuthorized | Should -BeFalse
+        $finding.Reasons | Should -Contain 'Client 70000000-0000-0000-0000-000000000003 still needs the original update (reported state: NotInstalled).'
+    }
+
+    It 'requires successful approval plus verified coverage for future AutoApprove dependency sequencing' -TestCases @(
+        @{ Outcome = 'Proposed'; Expected = $false },
+        @{ Outcome = 'Skipped'; Expected = $false },
+        @{ Outcome = 'Failed'; Expected = $false },
+        @{ Outcome = 'Partial'; Expected = $false },
+        @{ Outcome = 'Succeeded'; Expected = $true }
+    ) {
+        param($Outcome, $Expected)
+
+        $coverage = New-TestVerifiedCoverageFinding
+        $dependency = Get-WsusReplacementApprovalDependency -CoverageFinding $coverage `
+            -AutoApprove -ApprovalOutcome $Outcome `
+            -ApprovedReplacementRevisionIdentities @(
+                [pscustomobject]@{
+                    UpdateId = $script:lifecycleReplacementId
+                    RevisionNumber = 3
+                }
+            )
+
+        $dependency.Satisfied | Should -Be $Expected
+    }
+
+    It 'blocks a successful approval operation when per-client coverage remains partial' {
+        $coverage = New-TestVerifiedCoverageFinding
+        $coverage.Status = 'Preserve'
+        $coverage.ReplacementCoverageVerified = $false
+
+        $dependency = Get-WsusReplacementApprovalDependency -CoverageFinding $coverage `
+            -AutoApprove -ApprovalOutcome Succeeded
+
+        $dependency.Satisfied | Should -BeFalse
+    }
+
+    It 'verifies existing effective approvals in decline-only mode without creating an approval' {
+        $coverage = New-TestVerifiedCoverageFinding
+        $dependency = Get-WsusReplacementApprovalDependency -CoverageFinding $coverage
+
+        $dependency.Satisfied | Should -BeTrue
+        $dependency.ApprovalOutcome | Should -Be 'NotAttempted'
+        $dependency.Reasons | Should -Contain 'Existing effective replacement approvals and per-client coverage were verified; no approval was created.'
+    }
+
+    It 'does not accept successful AutoApprove evidence for a revision that did not establish coverage' {
+        $coverage = New-TestVerifiedCoverageFinding
+        $dependency = Get-WsusReplacementApprovalDependency -CoverageFinding $coverage `
+            -AutoApprove -ApprovalOutcome Succeeded -ApprovedReplacementRevisionIdentities @(
+                [pscustomobject]@{
+                    UpdateId = $script:lifecycleReplacementId
+                    RevisionNumber = 2
+                }
+            )
+
+        $dependency.Satisfied | Should -BeFalse
+        $dependency.Reasons | Should -Contain 'Successful approval evidence does not cover every exact replacement revision used for client coverage.'
+    }
+
+    It 'does not establish coverage from an update outside the verified supersedence graph' {
+        $original = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState 'NotInstalled')
+        )
+        $unrelatedId = [guid]'70000000-0000-0000-0000-000000000010'
+        $unrelated = New-TestCoveredReplacement -UpdateId $unrelatedId
+        $related = New-TestCoveredReplacement -UpdateId ([guid]'70000000-0000-0000-0000-000000000012')
+        $graph = New-TestSupersedenceGraph -OriginalEvidence $original `
+            -ReplacementEvaluations @($related)
+        $finding = Get-WsusClientCoverageFinding -OriginalEvidence $original `
+            -ReplacementEvaluations @($unrelated) -SupersedenceGraph $graph `
+            -EvaluationTime $script:lifecycleEvaluationTime `
+            -FreshnessCutoff $script:lifecycleFreshnessCutoff -RequireReplacementCoverage
+
+        $finding.Status | Should -Be 'Preserve'
+        $finding.ReplacementCoverageVerified | Should -BeFalse
+        $finding.Reasons | Should -Contain ('Replacement {0}:3 is not present in the verified supersedence graph.' -f
+            $unrelatedId)
+    }
+
+    It 'uses the effective install approval for a client with multiple group memberships' {
+        $groups = [guid[]]@($script:lifecycleGroupId, $script:lifecycleOtherGroupId)
+        $original = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState 'NotInstalled' -ComputerTargetGroupIds $groups)
+        )
+        $replacement = New-TestCoveredReplacement -ComputerTargetGroupIds $groups `
+            -EffectiveApprovalGroupId $script:lifecycleOtherGroupId `
+            -ApprovalGroupId $script:lifecycleOtherGroupId
+        $finding = Get-WsusClientCoverageFinding -OriginalEvidence $original `
+            -ReplacementEvaluations @($replacement) `
+            -SupersedenceGraph (New-TestSupersedenceGraph -OriginalEvidence $original `
+                -ReplacementEvaluations @($replacement)) `
+            -EvaluationTime $script:lifecycleEvaluationTime `
+            -FreshnessCutoff $script:lifecycleFreshnessCutoff -RequireReplacementCoverage
+
+        $finding.Status | Should -Be 'Verified'
+        $finding.Evidence.ClientAssessments[0].CoveringReplacementRevisions |
+            Should -Contain ('{0}:3' -f $script:lifecycleReplacementId)
+    }
+
+    It 'does not produce a superseded retirement candidate when replacement coverage was not requested' {
+        $original = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState 'Installed')
+        )
+        $coverage = Get-WsusClientCoverageFinding -OriginalEvidence $original `
+            -EvaluationTime $script:lifecycleEvaluationTime -FreshnessCutoff $script:lifecycleFreshnessCutoff
+        $dependency = Get-WsusReplacementApprovalDependency -CoverageFinding $coverage
+        $metadata = New-TestLifecycleMetadata -IsSuperseded $true -SupersedingUpdates @(
+            (New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 3)
+        )
+        $finding = Get-WsusUpdateLifecycleFinding -Metadata $metadata `
+            -ClientCoverageFinding $coverage -ApprovalDependency $dependency
+
+        $finding.RetirementCandidate | Should -BeFalse
+        $finding.RequiresPreservation | Should -BeTrue
+    }
+
+    It 'does not produce replacement coverage when the graph root revision is stale or the graph is incomplete' {
+        $original = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState 'NotInstalled')
+        )
+        $replacement = New-TestCoveredReplacement
+        $graph = New-TestSupersedenceGraph -OriginalEvidence $original `
+            -ReplacementEvaluations @($replacement)
+        $graph.Root.Identity.RevisionNumber = 2
+        $staleRoot = Get-WsusClientCoverageFinding -OriginalEvidence $original `
+            -ReplacementEvaluations @($replacement) -SupersedenceGraph $graph `
+            -EvaluationTime $script:lifecycleEvaluationTime `
+            -FreshnessCutoff $script:lifecycleFreshnessCutoff -RequireReplacementCoverage
+
+        $graph = New-TestSupersedenceGraph -OriginalEvidence $original `
+            -ReplacementEvaluations @($replacement) -Complete $false
+        $incomplete = Get-WsusClientCoverageFinding -OriginalEvidence $original `
+            -ReplacementEvaluations @($replacement) -SupersedenceGraph $graph `
+            -EvaluationTime $script:lifecycleEvaluationTime `
+            -FreshnessCutoff $script:lifecycleFreshnessCutoff -RequireReplacementCoverage
+
+        $staleRoot.Status | Should -Be 'Unresolved'
+        $staleRoot.ReplacementCoverageVerified | Should -BeFalse
+        $incomplete.Status | Should -Be 'Unresolved'
+        $incomplete.ReplacementCoverageVerified | Should -BeFalse
+    }
+
+    It 'preserves a superseded update when lifecycle and client evidence disagree about its direct replacements' {
+        $original = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState 'NotInstalled')
+        )
+        $replacement = New-TestCoveredReplacement
+        $coverage = Get-WsusClientCoverageFinding -OriginalEvidence $original `
+            -ReplacementEvaluations @($replacement) `
+            -SupersedenceGraph (New-TestSupersedenceGraph -OriginalEvidence $original `
+                -ReplacementEvaluations @($replacement)) `
+            -EvaluationTime $script:lifecycleEvaluationTime `
+            -FreshnessCutoff $script:lifecycleFreshnessCutoff -RequireReplacementCoverage
+        $differentReplacement = New-TestLifecycleUpdate `
+            -UpdateId ([guid]'70000000-0000-0000-0000-000000000011') -RevisionNumber 3
+        $metadata = New-TestLifecycleMetadata -IsSuperseded $true `
+            -SupersedingUpdates @($differentReplacement)
+        $dependency = Get-WsusReplacementApprovalDependency -CoverageFinding $coverage
+        $finding = Get-WsusUpdateLifecycleFinding -Metadata $metadata `
+            -ClientCoverageFinding $coverage -ApprovalDependency $dependency
+
+        $finding.RetirementCandidate | Should -BeFalse
+        $finding.RequiresPreservation | Should -BeTrue
+        $finding.Reasons | Should -Contain 'Client coverage was evaluated against a different supersedence relationship set; preserve the update.'
+    }
+
+    It 'reads the complete client reporting roster once through the documented read-only WSUS API' {
+        $server = [pscustomobject]@{
+            Targets = @(
+                [pscustomobject]@{
+                    Id = $script:lifecycleClientId
+                    LastReportedStatusTime = $script:lifecycleReportTime
+                    ComputerTargetGroupIds = [guid[]]@(
+                        $script:lifecycleGroupId, $script:lifecycleOtherGroupId
+                    )
+                }
+            )
+        }
+        $server | Add-Member ScriptMethod GetComputerTargets {
+            return ,$this.Targets
+        }
+
+        $roster = Get-WsusComputerReportingRoster -UpdateServer $server
+
+        $roster.Complete | Should -BeTrue
+        $roster.Targets.Count | Should -Be 1
+        $roster.Targets[0].ComputerTargetId | Should -Be $script:lifecycleClientId
+        $roster.Targets[0].ComputerTargetGroupIds.Count | Should -Be 2
+    }
+
+    It 'does not treat an empty client roster as complete and propagates systemic roster failures' {
+        $emptyServer = [pscustomobject]@{ Targets = @() }
+        $emptyServer | Add-Member ScriptMethod GetComputerTargets {
+            return ,$this.Targets
+        }
+        $emptyRoster = Get-WsusComputerReportingRoster -UpdateServer $emptyServer
+        $emptyRoster.Complete | Should -BeFalse
+        $emptyRoster.Issues | Should -Contain 'The registered client roster is empty; it does not prove that no client needs an update.'
+
+        $update = New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 3
+        $update | Add-Member ScriptMethod GetUpdateApprovals { return ,@() }
+        $evidence = Get-WsusUpdateClientEvidence -Update $update `
+            -AllComputersGroup 'All Computers' -ComputerRoster $emptyRoster
+        $evidence.Complete | Should -BeFalse
+        $evidence.ApprovalEvidenceComplete | Should -BeTrue
+
+        $failingServer = [pscustomobject]@{
+            ReadFailure = [UnauthorizedAccessException]::new('Fixture roster access denied')
+        }
+        $failingServer | Add-Member ScriptMethod GetComputerTargets {
+            throw $this.ReadFailure
+        }
+        { Get-WsusComputerReportingRoster -UpdateServer $failingServer } |
+            Should -Throw '*Fixture roster access denied*'
+    }
+
+    It 'does not create a retirement candidate without client, freshness, relationship, and approval evidence' {
+        $metadata = New-TestLifecycleMetadata -IsSuperseded $true -SupersedingUpdates @(
+            (New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 3)
+        )
+        $coverage = Get-WsusClientCoverageFinding -OriginalEvidence (
+            New-TestLifecycleEvidence -Reports @()
+        ) -EvaluationTime $script:lifecycleEvaluationTime -FreshnessCutoff $script:lifecycleFreshnessCutoff `
+            -RequireReplacementCoverage
+        $dependency = Get-WsusReplacementApprovalDependency -CoverageFinding $coverage
+        $finding = Get-WsusUpdateLifecycleFinding -Metadata $metadata `
+            -ClientCoverageFinding $coverage -ApprovalDependency $dependency
+
+        $finding.RetirementCandidate | Should -BeFalse
+        $finding.RequiresPreservation | Should -BeTrue
+        $finding.MutationAuthorized | Should -BeFalse
+    }
+
+    It 'marks a superseded update only as a potential candidate after coverage and approval dependency pass' {
+        $replacementMetadata = New-TestLifecycleMetadata -UpdateId $script:lifecycleReplacementId `
+            -RevisionNumber 3 -IsLatestRevision $true
+        $replacementEvaluation = New-TestCoveredReplacement
+        $originalEvidence = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState 'NotInstalled')
+        )
+        $coverage = Get-WsusClientCoverageFinding -OriginalEvidence $originalEvidence `
+            -ReplacementEvaluations @($replacementEvaluation) `
+            -SupersedenceGraph (New-TestSupersedenceGraph -OriginalEvidence $originalEvidence `
+                -ReplacementEvaluations @($replacementEvaluation)) `
+            -EvaluationTime $script:lifecycleEvaluationTime `
+            -FreshnessCutoff $script:lifecycleFreshnessCutoff -RequireReplacementCoverage
+        $dependency = Get-WsusReplacementApprovalDependency -CoverageFinding $coverage
+        $metadata = New-TestLifecycleMetadata -IsSuperseded $true -SupersedingUpdates @(
+            (New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 3)
+        )
+        $finding = Get-WsusUpdateLifecycleFinding -Metadata $metadata `
+            -ClientCoverageFinding $coverage -ApprovalDependency $dependency
+
+        $replacementMetadata.Identity.UpdateId | Should -Be $script:lifecycleReplacementId
+        $finding.LifecycleState | Should -Be 'Superseded'
+        $finding.RetirementCandidate | Should -BeTrue
+        $finding.MutationAuthorized | Should -BeFalse
+    }
+
+    It 'acquires client reports and revision-bound approval evidence through the documented read-only APIs' {
+        $approvalUpdate = New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 3
+        $approval = [pscustomobject]@{
+            ComputerTargetGroupId = $script:lifecycleGroupId
+            Action = 'Install'
+            State = 'Active'
+            IsOptional = $false
+            ApprovedUpdate = $approvalUpdate
+        }
+        $approval | Add-Member ScriptMethod GetUpdate { return $this.ApprovedUpdate }
+        $installation = [pscustomobject]@{
+            ComputerTargetId = $script:lifecycleClientId
+            UpdateId = $script:lifecycleReplacementId
+            AssociatedUpdate = $approvalUpdate
+            UpdateInstallationState = 'Installed'
+            UpdateApprovalAction = 'Install'
+            UpdateApprovalTargetGroupId = $script:lifecycleGroupId
+        }
+        $installation | Add-Member ScriptMethod GetUpdate { return $this.AssociatedUpdate }
+        $update = New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 3
+        $update | Add-Member NoteProperty InstallationInformation @($installation)
+        $update | Add-Member NoteProperty Approvals @($approval)
+        $update | Add-Member ScriptMethod GetUpdateInstallationInfoPerComputerTarget {
+            param($TargetGroup)
+
+            if ($TargetGroup -ne 'All Computers') {
+                throw 'Unexpected target group.'
+            }
+            return ,$this.InstallationInformation
+        }
+        $update | Add-Member ScriptMethod GetUpdateApprovals {
+            return ,$this.Approvals
+        }
+        $roster = [pscustomobject]@{
+            Complete = $true
+            Targets = @([pscustomobject]@{
+                ComputerTargetId = $script:lifecycleClientId
+                LastReportedStatusTime = $script:lifecycleReportTime
+                ComputerTargetGroupIds = [guid[]]@($script:lifecycleGroupId, $script:lifecycleOtherGroupId)
+            })
+        }
+
+        $evidence = Get-WsusUpdateClientEvidence -Update $update `
+            -AllComputersGroup 'All Computers' -ComputerRoster $roster
+
+        $evidence.Complete | Should -BeTrue
+        $evidence.ApprovalEvidenceComplete | Should -BeTrue
+        $evidence.Reports[0].EffectiveApprovalAction | Should -Be 'Install'
+        $evidence.Reports[0].ComputerTargetGroupIds.Count | Should -Be 2
+        $evidence.ApprovalRecords[0].RevisionIdentity.RevisionNumber | Should -Be 3
+        $evidence.ApprovalRecords[0].State | Should -Be 'Active'
+    }
+
+    It 'rejects client installation evidence bound to a different revision and incomplete approval collections' {
+        $wrongRevisionUpdate = New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 2
+        $installation = [pscustomobject]@{
+            ComputerTargetId = $script:lifecycleClientId
+            UpdateId = $script:lifecycleReplacementId
+            AssociatedUpdate = $wrongRevisionUpdate
+            UpdateInstallationState = 'Installed'
+            UpdateApprovalAction = 'Install'
+            UpdateApprovalTargetGroupId = $script:lifecycleGroupId
+        }
+        $installation | Add-Member ScriptMethod GetUpdate { return $this.AssociatedUpdate }
+        $update = New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 3
+        $update | Add-Member ScriptMethod GetUpdateInstallationInfoPerComputerTarget {
+            return ,@($this.InstallationInformation)
+        }
+        $update | Add-Member NoteProperty InstallationInformation @($installation)
+        $update | Add-Member ScriptMethod GetUpdateApprovals { return ,@() }
+        $roster = [pscustomobject]@{
+            Complete = $true
+            Targets = @([pscustomobject]@{
+                ComputerTargetId = $script:lifecycleClientId
+                LastReportedStatusTime = $script:lifecycleReportTime
+                ComputerTargetGroupIds = [guid[]]@($script:lifecycleGroupId)
+            })
+        }
+
+        $staleEvidence = Get-WsusUpdateClientEvidence -Update $update `
+            -AllComputersGroup 'All Computers' -ComputerRoster $roster
+        $staleEvidence.Complete | Should -BeFalse
+        $staleEvidence.Issues | Should -Contain (
+            'Installation evidence for client {0} is bound to a different update or revision.' -f
+                $script:lifecycleClientId
+        )
+
+        $update | Add-Member ScriptMethod GetUpdateApprovals { return $null } -Force
+        $missingApprovals = Get-WsusUpdateClientEvidence -Update $update `
+            -AllComputersGroup 'All Computers' -ComputerRoster $roster
+        $missingApprovals.ApprovalEvidenceComplete | Should -BeFalse
+        $missingApprovals.ApprovalIssues |
+            Should -Contain 'WSUS did not return an approval collection for the update revision.'
+    }
+
+    It 'returns missing client objects as incomplete evidence and propagates systemic client-report failures' {
+        $update = New-TestLifecycleUpdate -UpdateId $script:lifecycleReplacementId -RevisionNumber 3
+        $update | Add-Member NoteProperty ReadFailure (
+            [Microsoft.UpdateServices.Administration.WsusObjectNotFoundException]::new('Fixture update disappeared')
+        )
+        $update | Add-Member ScriptMethod GetUpdateInstallationInfoPerComputerTarget {
+            throw $this.ReadFailure
+        }
+        $update | Add-Member ScriptMethod GetUpdateApprovals { return ,@() }
+        $roster = [pscustomobject]@{
+            Complete = $true
+            Targets = @([pscustomobject]@{
+                ComputerTargetId = $script:lifecycleClientId
+                LastReportedStatusTime = $script:lifecycleReportTime
+                ComputerTargetGroupIds = [guid[]]@($script:lifecycleGroupId)
+            })
+        }
+
+        $missing = Get-WsusUpdateClientEvidence -Update $update `
+            -AllComputersGroup 'All Computers' -ComputerRoster $roster
+        $missing.Complete | Should -BeFalse
+        $missing.Issues | Should -Contain 'A WSUS object was not found while reading per-client installation information: Fixture update disappeared'
+
+        $update.ReadFailure = [UnauthorizedAccessException]::new('Fixture access denied')
+        { Get-WsusUpdateClientEvidence -Update $update -AllComputersGroup 'All Computers' -ComputerRoster $roster } |
+            Should -Throw '*Fixture access denied*'
+    }
+
+    It 'produces idempotent findings on rerun with the same revision-bound evidence' {
+        $original = New-TestLifecycleEvidence -Reports @(
+            (New-TestLifecycleReport -InstallationState 'NotInstalled')
+        )
+        $replacement = New-TestCoveredReplacement
+
+        $first = Get-WsusClientCoverageFinding -OriginalEvidence $original `
+            -ReplacementEvaluations @($replacement) `
+            -SupersedenceGraph (New-TestSupersedenceGraph -OriginalEvidence $original `
+                -ReplacementEvaluations @($replacement)) `
+            -EvaluationTime $script:lifecycleEvaluationTime `
+            -FreshnessCutoff $script:lifecycleFreshnessCutoff -RequireReplacementCoverage
+        $second = Get-WsusClientCoverageFinding -OriginalEvidence $original `
+            -ReplacementEvaluations @($replacement) `
+            -SupersedenceGraph (New-TestSupersedenceGraph -OriginalEvidence $original `
+                -ReplacementEvaluations @($replacement)) `
+            -EvaluationTime $script:lifecycleEvaluationTime `
+            -FreshnessCutoff $script:lifecycleFreshnessCutoff -RequireReplacementCoverage
+
+        $first.Status | Should -Be $second.Status
+        $first.Evidence.ClientAssessments.CoveringReplacementRevisions |
+            Should -Be $second.Evidence.ClientAssessments.CoveringReplacementRevisions
+    }
+}

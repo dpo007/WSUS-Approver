@@ -10,8 +10,9 @@ does not enumerate or change updates, and update-policy simulation is not
 implemented. Internal subscription and category evaluators are available for
 future policy processing and are tested with isolated fixtures.
 Policy-based declination is intended to be the default in the final workflow;
-it is currently blocked because language, lifecycle and final
-action-selection safeguards are incomplete. A run that reaches this gate returns
+it is currently blocked because language filtering and final
+lifecycle-dependent action selection are incomplete. Read-only lifecycle
+evaluators are implemented but are not called by the command. A run that reaches this gate returns
 **exit code 50**, not success. Automatic approval, upgrade approval and
 reevaluation are also unavailable; requesting them fails before synchronization.
 
@@ -317,8 +318,123 @@ and category checks pass. It retains reasons and evidence from both checks,
 with `Indeterminate` taking precedence over a known mismatch. Findings
 describe the implemented policy stages only. The script still stops at code
 50 without evaluating catalogue updates, simulating policy, or selecting an
-approval or declination action. Language, lifecycle and final action
-safeguards remain unavailable.
+approval or declination action. Language filtering and final
+lifecycle-dependent action selection remain unavailable.
+
+## Lifecycle evaluation (internal only)
+
+Issue #7 adds read-only lifecycle and client-evidence evaluators, but the
+command entrypoint does not call them, enumerate the update catalogue, or
+process updates. Their deterministic tests use isolated fixtures. This remains
+an intermediate implementation and is not production-ready.
+
+### Expiration and supersedence are different
+
+The evaluator uses the documented `IUpdate.PublicationState` (`Published` or
+`Expired`) to identify expiration. It does not infer expiration from age,
+declined status, title, release date, or supersedence. WSUS expiration
+automatically removes approval rules and declines the update. A finding only
+reports an expired update as already declined when `IsDeclined` is true and
+complete revision-specific approval evidence confirms there are no remaining
+approvals. Conflicting state or unavailable approval evidence is unresolved.
+No finding recommends restoring an expired update, repeating an already
+performed decline, or deleting catalogue metadata or content.
+
+`IUpdate.IsSuperseded` means that another update supersedes the current update.
+The relationship lookup uses `UpdatesThatSupersedeThisUpdate`, not the reverse
+relationship, bundled updates, or prerequisite links. Traversal is bound to
+update GUID and revision identities, de-duplicates repeated relationships,
+detects cycles, and has a fixed safety bound. Missing, stale, contradictory,
+or incomplete relationships do not establish replacement coverage. A chain
+does not by itself prove equivalent applicability: every proposed replacement
+must separately pass policy, current-revision, publication, client-reporting,
+and approval checks.
+
+**Superseded does not mean safe to decline.** A replacement that fails or has
+indeterminate subscription/category eligibility cannot establish coverage.
+The accepted subscription and category evaluators are reused; the lifecycle
+code does not duplicate their policy rules. `Eligible` here means eligible
+under those implemented policy stages only. It is not complete future
+approval eligibility because language filtering and final action selection
+remain unfinished.
+
+### Client applicability, freshness, and effective approval
+
+The read-only roster helper uses `IUpdateServer.GetComputerTargets()` to
+represent all client targets known to WSUS. A caller evaluating multiple
+updates should acquire and reuse one complete roster rather than repeat a
+client-wide query for each update. Each update's per-client evidence uses
+`IUpdate.GetUpdateInstallationInfoPerComputerTarget` for the All Computers
+group and must account for every target in that roster. An empty roster,
+missing client record, incomplete group membership, or contradictory report
+does not prove that no client needs the update.
+
+The explicit freshness contract requires a UTC evaluation time and a UTC
+cutoff. Each client's `LastReportedStatusTime` must be at or after the cutoff
+and no later than the evaluation time. Missing, stale, or future-dated times
+are unresolved. WSUS reports the last client status time but does not define a
+universal acceptable age; the internal cutoff has no default and is not a
+public script parameter. No production retention or inactivity policy is
+assumed.
+
+For the original update, `NotInstalled`, `Downloaded`, `Failed`, and
+`InstalledPendingReboot` preserve the update; unknown or unrecognized states
+are unresolved. A replacement only covers a client when that client's current
+report says `Installed`, WSUS reports an effective `Install` action for the
+client, and a non-optional, active approval record matches the exact
+replacement revision and effective target group. `NotApplicable`, pending,
+failed, downloaded, missing, stale, or unknown replacement reports do not count
+as installed coverage. Different replacements may cover different clients,
+but each client needing coverage must have its own verified replacement.
+
+Approval evaluation does not use aggregate `IUpdate.IsApproved` or the mere
+presence of an approval. It uses
+`IUpdateInstallationInfo.UpdateApprovalAction` and
+`UpdateApprovalTargetGroupId` for the effective per-client result, then matches
+that result to a revision-specific `IUpdateApproval` record with action
+`Install`, state `Active`, and `IsOptional` false. WSUS computes the effective
+approval across a client's group memberships and group hierarchy; the
+evaluator does not try to recreate that conflict-resolution logic. If the
+effective group, approval record, or revision cannot be matched, it preserves
+the update.
+
+`Get-WsusReplacementApprovalDependency` is read-only planning logic.
+Decline-only evaluation can satisfy the dependency only from already verified
+effective coverage; it never creates an approval. In a future `AutoApprove`
+workflow, the dependency also requires a successful approval outcome for
+every exact replacement revision used to cover clients. Proposed, skipped,
+failed, partial, unrelated, or stale-revision approvals do not satisfy it.
+`AutoApprove` remains rejected by the command, and Issue #7 adds no approval
+or decline writes.
+
+### Finding contract and deferred consumers
+
+The combined finding keeps `PolicyStatus` (subscription/category result)
+separate from `LifecycleState`, `RequiresPreservation`,
+`RetirementCandidate`, and `MutationAuthorized`. A policy mismatch never
+bypasses client-need or uncertainty protections. A retirement candidate is
+only a potential candidate; `MutationAuthorized` remains false and no WSUS
+mutation follows from the finding.
+
+Issues #8 through #10 are expected to consume these findings without
+collapsing policy eligibility into lifecycle safety: #8 adds language
+filtering; #9 handles previously declined update provenance and restoration;
+and #10 supplies final approval/upgrade eligibility, action ordering, native
+`ShouldProcess` execution, and the approval-before-dependent-decline workflow.
+They must preserve the evidence and reasons emitted here. No restoration,
+upgrade eligibility, catalogue simulation, or operational approval/decline
+path is implemented in Issue #7.
+
+API references: [IUpdate](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752700(v=vs.85)),
+[UpdateRelationship](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/bb294966(v=vs.85)),
+[IUpdateInstallationInfo properties](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752726(v=vs.85)),
+[IComputerTarget](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/aa354292(v=vs.85)),
+[IUpdateApproval](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752706(v=vs.85)),
+[UpdateInstallationState](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752934(v=vs.85)),
+[PublicationState](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752754(v=vs.85)),
+and [Managing WSUS updates](https://learn.microsoft.com/en-us/windows-server/administration/windows-server-update-services/manage/updates-operations).
+Fixtures verify the implementation contract, not live server behavior; no live
+WSUS integration was performed.
 
 ## Runtime requirements and diagnostics
 
@@ -361,12 +477,13 @@ read-only operations, not writes made solely to test permissions.
 
 Native ShouldProcess authorization is implemented for synchronization; update
 mutations and policy simulation remain unavailable. Internal subscription
-matching and category filtering are implemented in #5 and #6. Remaining work
-includes superseded and expired handling
-in #7, language filtering in #8, restoration in #9, and safe approval/upgrade
-eligibility in #10. The temporary blanket update-mutation regression guard
-and permanent-deletion prohibition remain in place until legitimate update
-mutation paths are introduced.
+matching and category filtering are implemented in #5 and #6. Issue #7 adds
+read-only expiration, supersedence, client coverage, and approval-dependency
+evaluators, but they are not invoked by the command and do not select an
+action. Remaining work includes language filtering in #8, restoration in #9,
+and final safe approval/upgrade eligibility and execution in #10. The temporary
+blanket update-mutation regression guard and permanent-deletion prohibition
+remain in place until authorized future issues implement those paths.
 
 ## Development and tests
 

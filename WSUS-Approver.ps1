@@ -12,8 +12,13 @@
     internal category evaluator checks release permissions before host
     architecture, uses WSUS metadata for bounded catalogue inferences, and
     preserves uncertainty. This command does not run either evaluator against
-    the catalogue or simulate update policy. It returns exit code 50 rather
-    than reporting incomplete policy work as success.
+    the catalogue or simulate update policy. Read-only lifecycle evaluators
+    distinguish expired publication state from supersedence and require
+    revision-bound client, replacement, and effective approval evidence before
+    reporting potential retirement candidacy. These helpers are not invoked by
+    the command, and a candidate is not authorization to mutate WSUS. The
+    command returns exit code 50 rather than reporting incomplete policy work
+    as success.
     It never deletes update metadata or content.
     Requires Windows PowerShell 5.1 Desktop in a 64-bit process and the UpdateServices module.
     Diagnostics are written to the logs directory and to the error stream on failure.
@@ -69,6 +74,12 @@
     Any future policy simulation will use the current WSUS catalogue, not
     hypothetical updates from a synchronization this run did not start.
     Update policy simulation is not implemented.
+    Internal lifecycle helpers are read-only and are not wired into the
+    command's runtime path. They require a complete client roster, explicit UTC
+    evaluation and report-freshness times, exact revision relationships, and
+    complete approval evidence. Missing or uncertain evidence preserves the
+    update; supersedence and policy ineligibility do not authorize declination.
+    Expired updates are never recommended for restoration or catalogue deletion.
     The wait is limited to two hours, polling every ten seconds to limit API load.
     Native -Confirm requests confirmation; the default ConfirmPreference does
     not prompt for this medium-impact operation during ordinary unattended runs.
@@ -972,6 +983,1196 @@ function Get-UpdatePolicyEligibility {
     return New-PolicyFinding -Status $status -Reasons ($subscription.Reasons + $category.Reasons) -Evidence @{
         Subscription = $subscription
         Category = $category
+    }
+}
+
+function Test-WsusObjectNotFoundFailure {
+    param (
+        [Parameter(Mandatory = $true)]
+        [System.Exception]$Exception
+    )
+
+    return $Exception.GetBaseException().GetType().FullName -eq
+        'Microsoft.UpdateServices.Administration.WsusObjectNotFoundException'
+}
+
+function Get-WsusUpdateLifecycleMetadata {
+    param (
+        [Parameter(Mandatory = $true)]
+        $Update
+    )
+
+    $metadata = [pscustomobject]@{
+        Identity = $null
+        IsLatestRevision = $null
+        PublicationState = $null
+        IsDeclined = $null
+        IsSuperseded = $null
+        SupersedingUpdates = @()
+        DuplicateRelationshipCount = 0
+        MissingObject = $null
+        Issues = @()
+    }
+
+    $read = 'update revision identity'
+    try {
+        $metadata.Identity = $Update.Id
+        $read = 'latest revision state'
+        $metadata.IsLatestRevision = $Update.IsLatestRevision
+        $read = 'publication state'
+        $publicationState = $Update.PublicationState
+        if ($null -ne $publicationState) {
+            $metadata.PublicationState = [string]$publicationState
+        }
+        $read = 'declined state'
+        $metadata.IsDeclined = $Update.IsDeclined
+        $read = 'supersedence state'
+        $metadata.IsSuperseded = $Update.IsSuperseded
+        $read = 'updates that supersede this update'
+        $relatedUpdates = $Update.GetRelatedUpdates('UpdatesThatSupersedeThisUpdate')
+    }
+    catch {
+        if (-not (Test-WsusObjectNotFoundFailure -Exception $_.Exception)) {
+            throw
+        }
+
+        $metadata.MissingObject = [pscustomobject]@{
+            Read = $read
+            Message = $_.Exception.GetBaseException().Message
+        }
+        return $metadata
+    }
+
+    if ($null -eq $relatedUpdates -or
+        $relatedUpdates -isnot [System.Collections.IEnumerable]) {
+        $metadata.Issues += 'WSUS did not return a superseding update collection.'
+        return $metadata
+    }
+
+    $updatesByRevision = @{}
+    $supersedingUpdates = New-Object System.Collections.ArrayList
+    foreach ($relatedUpdate in $relatedUpdates) {
+        if ($null -eq $relatedUpdate -or
+            -not (Test-WsusRevisionIdentity -Identity $relatedUpdate.Id)) {
+            $metadata.Issues += 'A superseding relationship has no valid update GUID and revision.'
+            continue
+        }
+
+        $key = '{0}:{1}' -f $relatedUpdate.Id.UpdateId, $relatedUpdate.Id.RevisionNumber
+        if ($updatesByRevision.ContainsKey($key)) {
+            $metadata.DuplicateRelationshipCount++
+            continue
+        }
+
+        $updatesByRevision[$key] = $true
+        if ($relatedUpdate.IsLatestRevision -isnot [bool] -or
+            -not $relatedUpdate.IsLatestRevision) {
+            $metadata.Issues += ('Superseding relationship {0} does not identify a confirmed latest revision.' -f $key)
+        }
+        [void]$supersedingUpdates.Add($relatedUpdate)
+    }
+
+    $metadata.SupersedingUpdates = @($supersedingUpdates.ToArray())
+    if ($metadata.IsSuperseded -isnot [bool]) {
+        $metadata.Issues += 'Supersedence state is missing or unrecognized.'
+    }
+    elseif ($metadata.IsSuperseded -and $metadata.SupersedingUpdates.Count -eq 0) {
+        $metadata.Issues += 'WSUS marks the update superseded but no superseding relationship was resolved.'
+    }
+    elseif (-not $metadata.IsSuperseded -and $metadata.SupersedingUpdates.Count -gt 0) {
+        $metadata.Issues += 'WSUS returned superseding relationships for an update not marked superseded.'
+    }
+
+    return $metadata
+}
+
+function Get-WsusSupersedenceGraph {
+    param (
+        [Parameter(Mandatory = $true)]
+        $Update,
+        [ValidateRange(1, 10000)]
+        [int]$MaximumUpdates = 128
+    )
+
+    $root = Get-WsusUpdateLifecycleMetadata -Update $Update
+    $issues = @($root.Issues)
+    $nodes = New-Object System.Collections.ArrayList
+    $pending = New-Object System.Collections.Queue
+    $visited = @{}
+    $rootKey = $null
+
+    if (Test-WsusRevisionIdentity -Identity $root.Identity) {
+        $rootKey = '{0}:{1}' -f $root.Identity.UpdateId, $root.Identity.RevisionNumber
+        $visited[$rootKey] = $true
+    }
+    else {
+        $issues += 'The root update GUID or concrete revision is unavailable.'
+    }
+
+    if ($null -ne $root.MissingObject) {
+        $issues += ('A WSUS object was not found while reading {0}.' -f $root.MissingObject.Read)
+    }
+
+    $cycleDetected = $false
+    $limitReached = $false
+    foreach ($replacement in $root.SupersedingUpdates) {
+        if ($pending.Count -ge $MaximumUpdates) {
+            $limitReached = $true
+            $issues += ('Supersedence traversal reached its {0}-update safety bound.' -f $MaximumUpdates)
+            break
+        }
+        [void]$pending.Enqueue([pscustomobject]@{
+            Update = $replacement
+            ParentKey = $rootKey
+            Ancestors = @($rootKey)
+        })
+    }
+
+    while ($pending.Count -gt 0) {
+        $item = $pending.Dequeue()
+        $identity = $item.Update.Id
+        if (-not (Test-WsusRevisionIdentity -Identity $identity)) {
+            $issues += 'A superseding update in the graph has no valid revision identity.'
+            continue
+        }
+
+        $key = '{0}:{1}' -f $identity.UpdateId, $identity.RevisionNumber
+        if ($key -in $item.Ancestors) {
+            $cycleDetected = $true
+            $issues += ('A supersedence cycle was detected at revision {0}.' -f $key)
+            continue
+        }
+        if ($visited.ContainsKey($key)) {
+            continue
+        }
+        if ($nodes.Count -ge $MaximumUpdates) {
+            $limitReached = $true
+            $issues += ('Supersedence traversal reached its {0}-update safety bound.' -f $MaximumUpdates)
+            break
+        }
+
+        $visited[$key] = $true
+        $nodeMetadata = Get-WsusUpdateLifecycleMetadata -Update $item.Update
+        [void]$nodes.Add([pscustomobject]@{
+            Identity = $nodeMetadata.Identity
+            ParentRevision = $item.ParentKey
+            Metadata = $nodeMetadata
+            Update = $item.Update
+        })
+
+        foreach ($issue in $nodeMetadata.Issues) {
+            $issues += ('Replacement {0}: {1}' -f $key, $issue)
+        }
+        if ($null -ne $nodeMetadata.MissingObject) {
+            $issues += ('A WSUS object was not found while reading {0} for replacement {1}.' -f
+                $nodeMetadata.MissingObject.Read, $key)
+            continue
+        }
+
+        $ancestors = @($item.Ancestors) + $key
+        foreach ($nextReplacement in $nodeMetadata.SupersedingUpdates) {
+            if ($pending.Count -ge $MaximumUpdates) {
+                $limitReached = $true
+                $issues += ('Supersedence traversal reached its {0}-update safety bound.' -f $MaximumUpdates)
+                break
+            }
+            [void]$pending.Enqueue([pscustomobject]@{
+                Update = $nextReplacement
+                ParentKey = $key
+                Ancestors = $ancestors
+            })
+        }
+    }
+
+    if ($pending.Count -gt 0) {
+        $limitReached = $true
+    }
+
+    return [pscustomobject]@{
+        Root = $root
+        Nodes = @($nodes.ToArray())
+        Issues = @($issues | Select-Object -Unique)
+        CycleDetected = $cycleDetected
+        TraversalLimitReached = $limitReached
+        Complete = $issues.Count -eq 0 -and -not $cycleDetected -and -not $limitReached
+    }
+}
+
+function Get-WsusComputerReportingRoster {
+    param (
+        [Parameter(Mandatory = $true)]
+        $UpdateServer
+    )
+
+    $issues = @()
+    $targets = New-Object System.Collections.ArrayList
+    $read = 'registered client targets'
+    try {
+        $computerTargets = $UpdateServer.GetComputerTargets()
+    }
+    catch {
+        if (-not (Test-WsusObjectNotFoundFailure -Exception $_.Exception)) {
+            throw
+        }
+
+        return [pscustomobject]@{
+            Complete = $false
+            Targets = @()
+            Issues = @(
+                ('A WSUS object was not found while reading {0}: {1}' -f
+                    $read, $_.Exception.GetBaseException().Message)
+            )
+        }
+    }
+
+    if ($null -eq $computerTargets -or
+        $computerTargets -isnot [System.Collections.IEnumerable]) {
+        return [pscustomobject]@{
+            Complete = $false
+            Targets = @()
+            Issues = @('WSUS did not return the registered client target collection.')
+        }
+    }
+
+    $seenComputerIds = @{}
+    foreach ($computer in $computerTargets) {
+        if ($null -eq $computer) {
+            $issues += 'WSUS returned a null client target.'
+            continue
+        }
+
+        $read = 'client identity, report time, and group membership'
+        try {
+            $computerId = $computer.Id
+            $lastReportedStatusTime = $computer.LastReportedStatusTime
+            $computerTargetGroupIds = $computer.ComputerTargetGroupIds
+        }
+        catch {
+            if (-not (Test-WsusObjectNotFoundFailure -Exception $_.Exception)) {
+                throw
+            }
+
+            $issues += ('A WSUS client object was not found while reading {0}: {1}' -f
+                $read, $_.Exception.GetBaseException().Message)
+            continue
+        }
+
+        if ($computerId -isnot [guid] -or $computerId -eq [guid]::Empty -or
+            $seenComputerIds.ContainsKey($computerId)) {
+            $issues += 'The registered client roster contains a missing or duplicate computer identity.'
+            continue
+        }
+        $seenComputerIds[$computerId] = $true
+
+        if ($lastReportedStatusTime -isnot [datetime] -or
+            $computerTargetGroupIds -isnot [System.Collections.IEnumerable]) {
+            $issues += ('Client {0} has incomplete report-time or group-membership metadata.' -f $computerId)
+            continue
+        }
+
+        $groupIds = @($computerTargetGroupIds)
+        if ($groupIds.Count -eq 0 -or
+            @($groupIds | Where-Object { $_ -isnot [guid] -or $_ -eq [guid]::Empty }).Count -gt 0) {
+            $issues += ('Client {0} has missing or invalid computer group membership.' -f $computerId)
+            continue
+        }
+
+        [void]$targets.Add([pscustomobject]@{
+            ComputerTargetId = $computerId
+            LastReportedStatusTime = $lastReportedStatusTime
+            ComputerTargetGroupIds = @($groupIds | Sort-Object -Unique)
+        })
+    }
+
+    if ($targets.Count -eq 0) {
+        $issues += 'The registered client roster is empty; it does not prove that no client needs an update.'
+    }
+
+    return [pscustomobject]@{
+        Complete = $issues.Count -eq 0
+        Targets = @($targets.ToArray())
+        Issues = @($issues | Select-Object -Unique)
+    }
+}
+
+function Get-WsusUpdateClientEvidence {
+    param (
+        [Parameter(Mandatory = $true)]
+        $Update,
+        [Parameter(Mandatory = $true)]
+        $AllComputersGroup,
+        [Parameter(Mandatory = $true)]
+        $ComputerRoster
+    )
+
+    $issues = @()
+    $reports = @()
+    $approvalRecords = @()
+    $approvalIssues = @()
+    $approvalEvidenceComplete = $true
+    $updateIdentity = $Update.Id
+
+    if (-not (Test-WsusRevisionIdentity -Identity $updateIdentity)) {
+        return [pscustomobject]@{
+            Complete = $false
+            RevisionIdentity = $updateIdentity
+            Reports = @()
+            ApprovalRecords = @()
+            ApprovalEvidenceComplete = $false
+            ApprovalIssues = @('The update does not expose a valid GUID and concrete revision.')
+            Issues = @('The update does not expose a valid GUID and concrete revision.')
+        }
+    }
+
+    $rosterIssues = @()
+    $computers = @()
+    if ($null -eq $ComputerRoster -or $ComputerRoster.Complete -isnot [bool] -or
+        -not $ComputerRoster.Complete) {
+        $rosterIssues += 'The client target roster is incomplete or unavailable.'
+    }
+    else {
+        $computers = @($ComputerRoster.Targets)
+        if ($computers.Count -eq 0) {
+            $rosterIssues += 'The client target roster is empty; it does not prove that no client needs the update.'
+        }
+    }
+
+    $read = 'revision-specific approvals'
+    $approvalCollectionReceived = $false
+    try {
+        $approvals = $Update.GetUpdateApprovals()
+        $approvalCollectionReceived = $true
+    }
+    catch {
+        if (-not (Test-WsusObjectNotFoundFailure -Exception $_.Exception)) {
+            throw
+        }
+
+        $approvalEvidenceComplete = $false
+        $approvalIssues += ('A WSUS object was not found while reading {0}: {1}' -f
+            $read, $_.Exception.GetBaseException().Message)
+    }
+
+    if ($approvalCollectionReceived -and
+        ($null -eq $approvals -or $approvals -isnot [System.Collections.IEnumerable])) {
+        $approvalEvidenceComplete = $false
+        $approvalIssues += 'WSUS did not return an approval collection for the update revision.'
+    }
+    elseif ($approvalCollectionReceived) {
+        foreach ($approval in $approvals) {
+            if ($null -eq $approval) {
+                $approvalEvidenceComplete = $false
+                $approvalIssues += 'WSUS returned a null approval record.'
+                continue
+            }
+
+            try {
+                $approvalUpdate = $approval.GetUpdate()
+                $approvalIdentity = if ($null -ne $approvalUpdate) { $approvalUpdate.Id }
+                $groupId = $approval.ComputerTargetGroupId
+                $action = $approval.Action
+                $state = $approval.State
+                $isOptional = $approval.IsOptional
+            }
+            catch {
+                if (-not (Test-WsusObjectNotFoundFailure -Exception $_.Exception)) {
+                    throw
+                }
+
+                $approvalEvidenceComplete = $false
+                $approvalIssues += ('A WSUS approval object was missing: {0}' -f
+                    $_.Exception.GetBaseException().Message)
+                continue
+            }
+
+            if (-not (Test-WsusRevisionIdentity -Identity $approvalIdentity) -or
+                $groupId -isnot [guid] -or $groupId -eq [guid]::Empty -or
+                $null -eq $action -or $null -eq $state -or $isOptional -isnot [bool]) {
+                $approvalEvidenceComplete = $false
+                $approvalIssues += 'WSUS returned an approval with incomplete revision, group, action, state, or optionality metadata.'
+                continue
+            }
+
+            $approvalRecords += [pscustomobject]@{
+                RevisionIdentity = $approvalIdentity
+                ComputerTargetGroupId = $groupId
+                Action = [string]$action
+                State = [string]$state
+                IsOptional = $isOptional
+            }
+        }
+    }
+
+    $issues += $approvalIssues
+    if ($rosterIssues.Count -gt 0) {
+        $issues += $rosterIssues
+        return [pscustomobject]@{
+            Complete = $false
+            RevisionIdentity = $updateIdentity
+            Reports = @()
+            ApprovalRecords = @($approvalRecords)
+            ApprovalEvidenceComplete = $approvalEvidenceComplete
+            ApprovalIssues = @($approvalIssues | Select-Object -Unique)
+            Issues = @($issues | Select-Object -Unique)
+        }
+    }
+
+    $read = 'per-client installation information'
+    try {
+        $installationInformation = $Update.GetUpdateInstallationInfoPerComputerTarget($AllComputersGroup)
+    }
+    catch {
+        if (-not (Test-WsusObjectNotFoundFailure -Exception $_.Exception)) {
+            throw
+        }
+
+        $issues += ('A WSUS object was not found while reading {0}: {1}' -f
+            $read, $_.Exception.GetBaseException().Message)
+        $installationInformation = @()
+    }
+    if ($null -eq $installationInformation -or
+        $installationInformation -isnot [System.Collections.IEnumerable]) {
+        $issues += 'WSUS did not return a per-client installation information collection.'
+        $installationInformation = @()
+    }
+
+    $rosterById = @{}
+    foreach ($computer in $computers) {
+        if ($null -eq $computer -or $computer.ComputerTargetId -isnot [guid] -or
+            $computer.ComputerTargetId -eq [guid]::Empty) {
+            $issues += 'The client roster contains an invalid computer target identity.'
+            continue
+        }
+
+        $computerId = $computer.ComputerTargetId
+        if ($rosterById.ContainsKey($computerId)) {
+            $issues += ('The client roster contains duplicate computer target {0}.' -f $computerId)
+            continue
+        }
+        $rosterById[$computerId] = $computer
+    }
+
+    $installationByComputer = @{}
+    if ($null -ne $installationInformation -and
+        $installationInformation -is [System.Collections.IEnumerable]) {
+        foreach ($installation in $installationInformation) {
+            if ($null -eq $installation) {
+                $issues += 'WSUS returned a null per-client installation record.'
+                continue
+            }
+
+            try {
+                $installationUpdate = $installation.GetUpdate()
+                $installationIdentity = if ($null -ne $installationUpdate) {
+                    $installationUpdate.Id
+                }
+                $computerId = $installation.ComputerTargetId
+                $installationUpdateId = $installation.UpdateId
+                $installationState = $installation.UpdateInstallationState
+                $effectiveApprovalAction = $installation.UpdateApprovalAction
+                $effectiveGroupId = $installation.UpdateApprovalTargetGroupId
+            }
+            catch {
+                if (-not (Test-WsusObjectNotFoundFailure -Exception $_.Exception)) {
+                    throw
+                }
+
+                $issues += ('A WSUS per-client installation object was missing: {0}' -f
+                    $_.Exception.GetBaseException().Message)
+                continue
+            }
+
+            if ($computerId -isnot [guid] -or $computerId -eq [guid]::Empty) {
+                $issues += 'A per-client installation record has no valid computer target identity.'
+                continue
+            }
+
+            if (-not $rosterById.ContainsKey($computerId)) {
+                $issues += ('WSUS returned installation evidence for unlisted client {0}.' -f $computerId)
+                continue
+            }
+            if ($installationByComputer.ContainsKey($computerId)) {
+                $issues += ('WSUS returned duplicate installation records for client {0}.' -f $computerId)
+                continue
+            }
+            if ($installationUpdateId -isnot [guid] -or
+                $installationUpdateId -ne $updateIdentity.UpdateId -or
+                -not (Test-WsusRevisionIdentity -Identity $installationIdentity) -or
+                $installationIdentity.UpdateId -ne $updateIdentity.UpdateId -or
+                $installationIdentity.RevisionNumber -ne $updateIdentity.RevisionNumber) {
+                $issues += ('Installation evidence for client {0} is bound to a different update or revision.' -f
+                    $computerId)
+                continue
+            }
+
+            if ($null -ne $effectiveGroupId -and
+                $effectiveGroupId -isnot [guid]) {
+                $issues += ('The effective approval group for client {0} is invalid.' -f $computerId)
+            }
+
+            $installationByComputer[$computerId] = [pscustomobject]@{
+                ComputerTargetId = $computerId
+                UpdateId = $installationUpdateId
+                RevisionIdentity = $installationIdentity
+                InstallationState = [string]$installationState
+                EffectiveApprovalAction = [string]$effectiveApprovalAction
+                EffectiveApprovalGroupId = $effectiveGroupId
+            }
+        }
+    }
+
+    foreach ($computerId in @($rosterById.Keys)) {
+        $computer = $rosterById[$computerId]
+        if ($computer.LastReportedStatusTime -isnot [datetime] -or
+            $computer.ComputerTargetGroupIds -isnot [System.Collections.IList]) {
+            $issues += ('Client {0} has incomplete report-time or group-membership metadata.' -f $computerId)
+            continue
+        }
+
+        $groupIds = @($computer.ComputerTargetGroupIds)
+        if ($groupIds.Count -eq 0 -or
+            @($groupIds | Where-Object { $_ -isnot [guid] -or $_ -eq [guid]::Empty }).Count -gt 0) {
+            $issues += ('Client {0} has missing or invalid computer group membership.' -f $computerId)
+            continue
+        }
+
+        if (-not $installationByComputer.ContainsKey($computerId)) {
+            $issues += ('No update installation record was returned for client {0}.' -f $computerId)
+            continue
+        }
+
+        $reports += [pscustomobject]@{
+            ComputerTargetId = $computerId
+            LastReportedStatusTime = $computer.LastReportedStatusTime
+            ComputerTargetGroupIds = @($groupIds | Sort-Object -Unique)
+            InstallationState = $installationByComputer[$computerId].InstallationState
+            EffectiveApprovalAction = $installationByComputer[$computerId].EffectiveApprovalAction
+            EffectiveApprovalGroupId = $installationByComputer[$computerId].EffectiveApprovalGroupId
+        }
+    }
+
+    return [pscustomobject]@{
+        Complete = $issues.Count -eq 0 -and $reports.Count -eq $rosterById.Count
+        RevisionIdentity = $updateIdentity
+        Reports = @($reports)
+        ApprovalRecords = @($approvalRecords)
+        ApprovalEvidenceComplete = $approvalEvidenceComplete
+        ApprovalIssues = @($approvalIssues | Select-Object -Unique)
+        Issues = @($issues | Select-Object -Unique)
+    }
+}
+
+function Get-WsusClientCoverageFinding {
+    param (
+        [Parameter(Mandatory = $true)]
+        $OriginalEvidence,
+        [object[]]$ReplacementEvaluations = @(),
+        $SupersedenceGraph,
+        [Parameter(Mandatory = $true)]
+        [datetime]$EvaluationTime,
+        $FreshnessCutoff,
+        [switch]$RequireReplacementCoverage
+    )
+
+    $reasons = @()
+    $clientAssessments = @()
+    $evidenceComplete = $true
+
+    if ($EvaluationTime.Kind -ne [System.DateTimeKind]::Utc) {
+        $reasons += 'Evaluation time must be an explicit UTC timestamp.'
+        $evidenceComplete = $false
+    }
+    if ($FreshnessCutoff -isnot [datetime] -or
+        $FreshnessCutoff.Kind -ne [System.DateTimeKind]::Utc -or
+        $FreshnessCutoff -gt $EvaluationTime) {
+        $reasons += 'A valid explicit UTC report-freshness cutoff is required; no default age is assumed.'
+        $evidenceComplete = $false
+    }
+    if ($OriginalEvidence.Complete -isnot [bool] -or
+        -not $OriginalEvidence.Complete) {
+        $reasons += 'Original update client evidence is incomplete.'
+        $reasons += @($OriginalEvidence.Issues)
+        $evidenceComplete = $false
+    }
+    if (-not (Test-WsusRevisionIdentity -Identity $OriginalEvidence.RevisionIdentity)) {
+        $reasons += 'Original client evidence is not bound to a concrete update revision.'
+        $evidenceComplete = $false
+    }
+
+    $supersedingRevisionKeys = @{}
+    $directSupersedingRevisionKeys = @{}
+    $supersedenceGraphComplete = $false
+    $supersedenceGraphRootIdentity = $null
+    if ($RequireReplacementCoverage) {
+        if ($null -eq $SupersedenceGraph -or
+            $SupersedenceGraph.Complete -isnot [bool] -or
+            -not $SupersedenceGraph.Complete) {
+            $reasons += 'A complete supersedence graph is required to establish replacement coverage.'
+            $evidenceComplete = $false
+        }
+        else {
+            $graphRoot = $SupersedenceGraph.Root
+            if ($null -eq $graphRoot -or
+                -not (Test-WsusRevisionIdentity -Identity $graphRoot.Identity) -or
+                $graphRoot.Identity.UpdateId -ne $OriginalEvidence.RevisionIdentity.UpdateId -or
+                $graphRoot.Identity.RevisionNumber -ne $OriginalEvidence.RevisionIdentity.RevisionNumber -or
+                $graphRoot.IsSuperseded -isnot [bool] -or
+                -not $graphRoot.IsSuperseded) {
+                $reasons += 'The supersedence graph is not bound to the exact superseded original revision.'
+                $evidenceComplete = $false
+            }
+            else {
+                $supersedenceGraphComplete = $true
+                $supersedenceGraphRootIdentity = $graphRoot.Identity
+                $graphRootKey = '{0}:{1}' -f $graphRoot.Identity.UpdateId, $graphRoot.Identity.RevisionNumber
+                foreach ($node in @($SupersedenceGraph.Nodes)) {
+                    if ($null -eq $node -or
+                        -not (Test-WsusRevisionIdentity -Identity $node.Identity) -or
+                        $null -eq $node.Metadata -or
+                        -not (Test-WsusRevisionIdentity -Identity $node.Metadata.Identity) -or
+                        $node.Identity.UpdateId -ne $node.Metadata.Identity.UpdateId -or
+                        $node.Identity.RevisionNumber -ne $node.Metadata.Identity.RevisionNumber) {
+                        $reasons += 'The supersedence graph contains a replacement without a consistent revision identity.'
+                        $evidenceComplete = $false
+                        $supersedenceGraphComplete = $false
+                        continue
+                    }
+
+                    $nodeKey = '{0}:{1}' -f $node.Identity.UpdateId, $node.Identity.RevisionNumber
+                    if ($supersedingRevisionKeys.ContainsKey($nodeKey)) {
+                        $reasons += ('The supersedence graph contains duplicate replacement revision {0}.' -f $nodeKey)
+                        $evidenceComplete = $false
+                        $supersedenceGraphComplete = $false
+                        continue
+                    }
+                    $supersedingRevisionKeys[$nodeKey] = $true
+                    if ($node.ParentRevision -eq $graphRootKey) {
+                        $directSupersedingRevisionKeys[$nodeKey] = $true
+                    }
+                }
+
+                if ($supersedingRevisionKeys.Count -eq 0) {
+                    $reasons += 'The verified supersedence graph contains no replacement revisions.'
+                    $evidenceComplete = $false
+                    $supersedenceGraphComplete = $false
+                }
+                elseif ($directSupersedingRevisionKeys.Count -eq 0) {
+                    $reasons += 'The verified supersedence graph contains no direct replacement of the original revision.'
+                    $evidenceComplete = $false
+                    $supersedenceGraphComplete = $false
+                }
+            }
+        }
+    }
+
+    $originalReports = @($OriginalEvidence.Reports)
+    if ($originalReports.Count -eq 0) {
+        $reasons += 'No client reports were returned; an empty report does not prove that no client needs the update.'
+        $evidenceComplete = $false
+    }
+
+    $reportsByClient = @{}
+    foreach ($report in $originalReports) {
+        if ($null -eq $report -or $report.ComputerTargetId -isnot [guid] -or
+            $report.ComputerTargetId -eq [guid]::Empty -or
+            $reportsByClient.ContainsKey($report.ComputerTargetId)) {
+            $reasons += 'Original update evidence contains a missing or duplicate client identity.'
+            $evidenceComplete = $false
+            continue
+        }
+
+        $reportsByClient[$report.ComputerTargetId] = $report
+        if ($report.LastReportedStatusTime -isnot [datetime] -or
+            $report.LastReportedStatusTime -eq [datetime]::MinValue -or
+            $report.LastReportedStatusTime.Kind -ne [System.DateTimeKind]::Utc -or
+            ($FreshnessCutoff -is [datetime] -and
+                ($report.LastReportedStatusTime -lt $FreshnessCutoff -or
+                    $report.LastReportedStatusTime -gt $EvaluationTime))) {
+            $reasons += ('Client {0} has missing, stale, or future-dated status evidence.' -f $report.ComputerTargetId)
+            $evidenceComplete = $false
+        }
+    }
+
+    $replacementReportsByIdentity = @{}
+    foreach ($replacement in $ReplacementEvaluations) {
+        $metadata = $replacement.Metadata
+        $policyFinding = $replacement.PolicyFinding
+        $clientEvidence = $replacement.ClientEvidence
+        if ($null -eq $metadata -or
+            -not (Test-WsusRevisionIdentity -Identity $metadata.Identity) -or
+            $metadata.IsLatestRevision -isnot [bool] -or
+            -not $metadata.IsLatestRevision -or
+            $metadata.PublicationState -ne 'Published' -or
+            $metadata.IsDeclined -isnot [bool] -or
+            $metadata.IsDeclined -or
+            $null -ne $metadata.MissingObject -or
+            @($metadata.Issues).Count -gt 0) {
+            $reasons += 'A replacement has missing, stale, expired, declined, or contradictory lifecycle metadata.'
+            continue
+        }
+        if ($RequireReplacementCoverage) {
+            $replacementKey = '{0}:{1}' -f $metadata.Identity.UpdateId, $metadata.Identity.RevisionNumber
+            if (-not $supersedingRevisionKeys.ContainsKey($replacementKey)) {
+                $reasons += ('Replacement {0} is not present in the verified supersedence graph.' -f $replacementKey)
+                continue
+            }
+        }
+        if ($null -eq $policyFinding -or $policyFinding.Status -ne 'Eligible') {
+            $reasons += ('Replacement {0}:{1} does not have confirmed subscription and category eligibility.' -f
+                $metadata.Identity.UpdateId, $metadata.Identity.RevisionNumber)
+            if ($null -ne $policyFinding) {
+                $reasons += @($policyFinding.Reasons)
+            }
+            continue
+        }
+        if ($null -eq $clientEvidence -or
+            $clientEvidence.Complete -isnot [bool] -or
+            -not $clientEvidence.Complete) {
+            $reasons += ('Client applicability or approval evidence for replacement {0}:{1} is incomplete.' -f
+                $metadata.Identity.UpdateId, $metadata.Identity.RevisionNumber)
+            if ($null -ne $clientEvidence) {
+                $reasons += @($clientEvidence.Issues)
+            }
+            $evidenceComplete = $false
+            continue
+        }
+        if (-not (Test-WsusRevisionIdentity -Identity $clientEvidence.RevisionIdentity) -or
+            $clientEvidence.RevisionIdentity.UpdateId -ne $metadata.Identity.UpdateId -or
+            $clientEvidence.RevisionIdentity.RevisionNumber -ne $metadata.Identity.RevisionNumber) {
+            $reasons += ('Client evidence for replacement {0}:{1} is bound to a different or unknown revision.' -f
+                $metadata.Identity.UpdateId, $metadata.Identity.RevisionNumber)
+            $evidenceComplete = $false
+            continue
+        }
+
+        $replacementKey = '{0}:{1}' -f $metadata.Identity.UpdateId, $metadata.Identity.RevisionNumber
+        if ($replacementReportsByIdentity.ContainsKey($replacementKey)) {
+            $reasons += ('Duplicate replacement evaluation for revision {0}.' -f $replacementKey)
+            $evidenceComplete = $false
+            continue
+        }
+
+        $replacementClientReports = @{}
+        foreach ($replacementReport in @($clientEvidence.Reports)) {
+            if ($null -eq $replacementReport -or
+                $replacementReport.ComputerTargetId -isnot [guid] -or
+                $replacementClientReports.ContainsKey($replacementReport.ComputerTargetId)) {
+                $reasons += ('Replacement {0} has missing or duplicate client evidence.' -f $replacementKey)
+                $evidenceComplete = $false
+                continue
+            }
+            $replacementClientReports[$replacementReport.ComputerTargetId] = $replacementReport
+        }
+
+        $replacementReportsByIdentity[$replacementKey] = [pscustomobject]@{
+            Metadata = $metadata
+            PolicyFinding = $policyFinding
+            ClientEvidence = $clientEvidence
+            ReportsByClient = $replacementClientReports
+        }
+    }
+
+    $uncoveredClientFound = $false
+    foreach ($computerId in @($reportsByClient.Keys)) {
+        $originalReport = $reportsByClient[$computerId]
+        $state = [string]$originalReport.InstallationState
+        $coveredBy = @()
+
+        if ($state -notin @('Installed', 'NotApplicable', 'NotInstalled', 'Downloaded', 'Failed', 'InstalledPendingReboot', 'Unknown')) {
+            $reasons += ('Client {0} has an unrecognized original update state: {1}.' -f $computerId, $state)
+            $evidenceComplete = $false
+        }
+        elseif ($state -eq 'Unknown') {
+            $reasons += ('Client {0} has an unknown original update state.' -f $computerId)
+            $evidenceComplete = $false
+        }
+        elseif ($state -eq 'InstalledPendingReboot') {
+            $reasons += ('Client {0} has an original update pending reboot; preserve it.' -f $computerId)
+            $uncoveredClientFound = $true
+        }
+        elseif ($RequireReplacementCoverage -and $state -ne 'NotApplicable') {
+            foreach ($replacementKey in @($replacementReportsByIdentity.Keys)) {
+                $replacement = $replacementReportsByIdentity[$replacementKey]
+                if (-not $replacement.ReportsByClient.ContainsKey($computerId)) {
+                    $reasons += ('Replacement {0} has no report for client {1}.' -f $replacementKey, $computerId)
+                    $evidenceComplete = $false
+                    continue
+                }
+
+                $replacementReport = $replacement.ReportsByClient[$computerId]
+                if ($replacementReport.LastReportedStatusTime -isnot [datetime] -or
+                    $replacementReport.LastReportedStatusTime -eq [datetime]::MinValue -or
+                    $replacementReport.LastReportedStatusTime.Kind -ne [System.DateTimeKind]::Utc -or
+                    ($FreshnessCutoff -is [datetime] -and
+                        ($replacementReport.LastReportedStatusTime -lt $FreshnessCutoff -or
+                            $replacementReport.LastReportedStatusTime -gt $EvaluationTime))) {
+                    $reasons += ('Replacement report for client {0} is stale or invalid.' -f $computerId)
+                    $evidenceComplete = $false
+                    continue
+                }
+                if (($originalReport.ComputerTargetGroupIds -join ',') -ne
+                    ($replacementReport.ComputerTargetGroupIds -join ',')) {
+                    $reasons += ('Client {0} group membership changed or conflicts between update reports.' -f $computerId)
+                    $evidenceComplete = $false
+                    continue
+                }
+
+                $approvalGroupId = $replacementReport.EffectiveApprovalGroupId
+                if ($replacementReport.InstallationState -ne 'Installed' -or
+                    $replacementReport.EffectiveApprovalAction -ne 'Install' -or
+                    $approvalGroupId -isnot [guid] -or $approvalGroupId -eq [guid]::Empty) {
+                    continue
+                }
+
+                $revision = $replacement.Metadata.Identity
+                $approval = @($replacement.ClientEvidence.ApprovalRecords | Where-Object {
+                    $_.RevisionIdentity.UpdateId -eq $revision.UpdateId -and
+                    $_.RevisionIdentity.RevisionNumber -eq $revision.RevisionNumber -and
+                    $_.ComputerTargetGroupId -eq $approvalGroupId -and
+                    $_.Action -eq 'Install' -and
+                    $_.State -eq 'Active' -and
+                    -not $_.IsOptional
+                })
+                if ($approval.Count -gt 0) {
+                    $coveredBy += $replacementKey
+                }
+            }
+
+            if ($coveredBy.Count -eq 0) {
+                $reasons += ('Client {0} has no applicable, installed, effectively install-approved replacement with current revision evidence.' -f
+                    $computerId)
+                $uncoveredClientFound = $true
+            }
+        }
+        elseif (-not $RequireReplacementCoverage -and
+            $state -in @('NotInstalled', 'Downloaded', 'Failed')) {
+            $reasons += ('Client {0} still needs the original update (reported state: {1}).' -f $computerId, $state)
+            $uncoveredClientFound = $true
+        }
+
+        $clientAssessments += [pscustomobject]@{
+            ComputerTargetId = $computerId
+            OriginalState = $state
+            ReplacementCoverageRequired = $RequireReplacementCoverage -and $state -ne 'NotApplicable'
+            CoveringReplacementRevisions = @($coveredBy)
+        }
+    }
+
+    if ($RequireReplacementCoverage -and $replacementReportsByIdentity.Count -eq 0) {
+        $reasons += 'No replacement has verified policy, client applicability, and approval evidence.'
+        $uncoveredClientFound = $true
+    }
+
+    $status = 'Verified'
+    if (-not $evidenceComplete) {
+        $status = 'Unresolved'
+    }
+    elseif ($uncoveredClientFound) {
+        $status = 'Preserve'
+    }
+
+    $replacementRevisionIdentities = @()
+    foreach ($replacementKey in @($replacementReportsByIdentity.Keys | Sort-Object)) {
+        $replacementRevisionIdentities += $replacementReportsByIdentity[$replacementKey].Metadata.Identity
+    }
+
+    return [pscustomobject]@{
+        Status = $status
+        ReplacementCoverageRequested = $RequireReplacementCoverage.IsPresent
+        ReplacementCoverageVerified = $RequireReplacementCoverage.IsPresent -and $status -eq 'Verified'
+        RequiresPreservation = $status -ne 'Verified'
+        Reasons = @($reasons | Select-Object -Unique)
+        Evidence = @{
+            EvaluationTime = $EvaluationTime
+            FreshnessCutoff = $FreshnessCutoff
+            OriginalRevisionIdentity = $OriginalEvidence.RevisionIdentity
+            RelevantClientCount = $reportsByClient.Count
+            ClientAssessments = @($clientAssessments)
+            ReplacementRevisionIdentities = @($replacementRevisionIdentities)
+            SupersedenceGraphRootIdentity = $supersedenceGraphRootIdentity
+            SupersedingRevisionKeys = @($directSupersedingRevisionKeys.Keys | Sort-Object)
+            SupersedenceGraphComplete = $supersedenceGraphComplete
+        }
+    }
+}
+
+function Get-WsusReplacementApprovalDependency {
+    param (
+        [Parameter(Mandatory = $true)]
+        $CoverageFinding,
+        [switch]$AutoApprove,
+        [object[]]$ApprovedReplacementRevisionIdentities = @(),
+        [ValidateSet('NotAttempted', 'Proposed', 'Skipped', 'Failed', 'Partial', 'Succeeded')]
+        [string]$ApprovalOutcome = 'NotAttempted'
+    )
+
+    $coverageEvidence = $CoverageFinding.Evidence
+    $clientAssessments = @($coverageEvidence.ClientAssessments)
+    $coveredRevisionKeys = @()
+    $coverageEvidenceValid = $CoverageFinding.Status -eq 'Verified' -and
+        $CoverageFinding.ReplacementCoverageRequested -eq $true -and
+        $CoverageFinding.ReplacementCoverageVerified -eq $true -and
+        $coverageEvidence.SupersedenceGraphComplete -eq $true -and
+        @($coverageEvidence.SupersedingRevisionKeys).Count -gt 0 -and
+        $clientAssessments.Count -gt 0
+    foreach ($assessment in $clientAssessments) {
+        $coveringRevisions = @($assessment.CoveringReplacementRevisions)
+        if ($assessment.ReplacementCoverageRequired -and $coveringRevisions.Count -eq 0) {
+            $coverageEvidenceValid = $false
+        }
+        $coveredRevisionKeys += $coveringRevisions
+    }
+    $coveredRevisionKeys = @($coveredRevisionKeys | Select-Object -Unique)
+
+    $knownReplacementKeys = @()
+    foreach ($identity in @($coverageEvidence.ReplacementRevisionIdentities)) {
+        if (-not (Test-WsusRevisionIdentity -Identity $identity)) {
+            $coverageEvidenceValid = $false
+            continue
+        }
+        $knownReplacementKeys += '{0}:{1}' -f $identity.UpdateId, $identity.RevisionNumber
+    }
+    if ($coveredRevisionKeys.Count -eq 0 -or
+        @($coveredRevisionKeys | Where-Object { $_ -notin $knownReplacementKeys }).Count -gt 0) {
+        $coverageEvidenceValid = $false
+    }
+
+    $coverageVerified = $coverageEvidenceValid
+    $dependencySatisfied = $false
+    $reason = 'Replacement approval and per-client coverage are not verified.'
+    $approvedRevisionKeys = @()
+    $approvedRevisionIdentitiesValid = $true
+    foreach ($identity in $ApprovedReplacementRevisionIdentities) {
+        if (-not (Test-WsusRevisionIdentity -Identity $identity)) {
+            $approvedRevisionIdentitiesValid = $false
+            continue
+        }
+        $approvedRevisionKeys += '{0}:{1}' -f $identity.UpdateId, $identity.RevisionNumber
+    }
+    $approvedRevisionKeys = @($approvedRevisionKeys | Select-Object -Unique)
+
+    if ($AutoApprove) {
+        if ($ApprovalOutcome -eq 'Succeeded' -and $coverageVerified) {
+            $missingApprovedRevisions = @($coveredRevisionKeys | Where-Object {
+                $_ -notin $approvedRevisionKeys
+            })
+            if ($approvedRevisionIdentitiesValid -and $missingApprovedRevisions.Count -eq 0) {
+                $dependencySatisfied = $true
+                $reason = 'Replacement approval succeeded for every revision used in verified effective client coverage.'
+            }
+            else {
+                $reason = 'Successful approval evidence does not cover every exact replacement revision used for client coverage.'
+            }
+        }
+        elseif ($ApprovalOutcome -in @('Proposed', 'Skipped', 'Failed', 'Partial')) {
+            $reason = ('Replacement approval outcome {0} cannot satisfy the approval-before-decline dependency.' -f
+                $ApprovalOutcome)
+        }
+        else {
+            $reason = 'AutoApprove requires successful replacement approval and verified effective client coverage.'
+        }
+    }
+    elseif ($coverageVerified -and $ApprovalOutcome -eq 'NotAttempted') {
+        $dependencySatisfied = $true
+        $reason = 'Existing effective replacement approvals and per-client coverage were verified; no approval was created.'
+    }
+    elseif ($ApprovalOutcome -ne 'NotAttempted') {
+        $reason = 'Decline-only evaluation cannot rely on an approval operation.'
+    }
+
+    return [pscustomobject]@{
+        Required = $true
+        Satisfied = $dependencySatisfied
+        ApprovalOutcome = $ApprovalOutcome
+        AutoApprove = $AutoApprove.IsPresent
+        Reasons = @($reason)
+        Evidence = @{
+            CoverageStatus = $CoverageFinding.Status
+            CoverageVerified = $coverageVerified
+            CoveredReplacementRevisionKeys = $coveredRevisionKeys
+            ApprovedReplacementRevisionKeys = $approvedRevisionKeys
+        }
+    }
+}
+
+function Test-WsusSupersedenceRelationshipSet {
+    param (
+        [Parameter(Mandatory = $true)]
+        $Metadata,
+        [Parameter(Mandatory = $true)]
+        $CoverageFinding
+    )
+
+    $coverageEvidence = $CoverageFinding.Evidence
+    if ($null -eq $coverageEvidence -or
+        -not (Test-WsusRevisionIdentity -Identity $coverageEvidence.SupersedenceGraphRootIdentity) -or
+        $coverageEvidence.SupersedenceGraphRootIdentity.UpdateId -ne $Metadata.Identity.UpdateId -or
+        $coverageEvidence.SupersedenceGraphRootIdentity.RevisionNumber -ne $Metadata.Identity.RevisionNumber) {
+        return $false
+    }
+
+    $metadataRelationshipKeys = @()
+    foreach ($replacement in $Metadata.SupersedingUpdates) {
+        if ($null -eq $replacement -or
+            -not (Test-WsusRevisionIdentity -Identity $replacement.Id)) {
+            return $false
+        }
+        $metadataRelationshipKeys += '{0}:{1}' -f $replacement.Id.UpdateId, $replacement.Id.RevisionNumber
+    }
+
+    $metadataRelationshipKeys = @($metadataRelationshipKeys | Sort-Object -Unique)
+    $coverageRelationshipKeys = @($coverageEvidence.SupersedingRevisionKeys | Sort-Object -Unique)
+    return $metadataRelationshipKeys.Count -gt 0 -and
+        ($metadataRelationshipKeys -join '|') -eq ($coverageRelationshipKeys -join '|')
+}
+
+function Get-WsusUpdateLifecycleFinding {
+    param (
+        [Parameter(Mandatory = $true)]
+        $Metadata,
+        $ClientCoverageFinding,
+        [object[]]$ApprovalRecords = @(),
+        [bool]$ApprovalEvidenceComplete = $false,
+        $ApprovalDependency
+    )
+
+    $reasons = @()
+    $state = 'Unresolved'
+    $preserve = $true
+    $retirementCandidate = $false
+    $alreadyDeclined = $false
+
+    if ($null -ne $Metadata.MissingObject) {
+        $reasons += ('A WSUS object was not found while reading {0}: {1}' -f
+            $Metadata.MissingObject.Read, $Metadata.MissingObject.Message)
+    }
+    elseif (-not (Test-WsusRevisionIdentity -Identity $Metadata.Identity)) {
+        $reasons += 'The lifecycle finding is not bound to a valid update GUID and concrete revision.'
+    }
+    elseif ($Metadata.IsLatestRevision -isnot [bool] -or
+        -not $Metadata.IsLatestRevision) {
+        $reasons += 'Only a confirmed latest update revision can be evaluated; preserve this revision.'
+    }
+    elseif ($Metadata.PublicationState -eq 'Expired') {
+        $matchingApprovals = @($ApprovalRecords | Where-Object {
+            $_.RevisionIdentity.UpdateId -eq $Metadata.Identity.UpdateId -and
+            $_.RevisionIdentity.RevisionNumber -eq $Metadata.Identity.RevisionNumber
+        })
+        if ($Metadata.IsDeclined -eq $true -and
+            $ApprovalEvidenceComplete -and
+            $matchingApprovals.Count -eq 0) {
+            $state = 'Expired'
+            $alreadyDeclined = $true
+            $reasons += 'WSUS reports an expired update and has already declined it; do not recommend another decline or restoration.'
+        }
+        elseif ($Metadata.IsDeclined -eq $true -and -not $ApprovalEvidenceComplete) {
+            $reasons += 'Expired publication state is confirmed, but revision-specific approval evidence is incomplete; preserve for review.'
+        }
+        else {
+            $reasons += 'Expired publication state conflicts with declined state or revision-specific approval records; preserve for review.'
+        }
+        $reasons += @($Metadata.Issues)
+        if ($Metadata.IsSuperseded -eq $true) {
+            $reasons += 'The expired update is also marked superseded; supersedence does not override expiration or authorize retirement.'
+        }
+    }
+    elseif ($Metadata.PublicationState -ne 'Published') {
+        $reasons += 'Publication state is missing or unrecognized; it is not treated as active.'
+    }
+    elseif ($Metadata.IsDeclined -isnot [bool]) {
+        $reasons += 'Declined state is missing or unrecognized; preserve the update.'
+    }
+    elseif ($Metadata.IsDeclined) {
+        $state = 'PreviouslyDeclined'
+        $alreadyDeclined = $true
+        $reasons += 'The update is already declined; restoration and decline-provenance decisions are deferred to Issue #9.'
+    }
+    elseif ($Metadata.IsSuperseded -isnot [bool] -or @($Metadata.Issues).Count -gt 0) {
+        $reasons += 'Supersedence evidence is missing or contradictory; preserve the update.'
+    }
+    elseif ($Metadata.IsSuperseded -and $Metadata.SupersedingUpdates.Count -eq 0) {
+        $reasons += 'WSUS marks the update superseded but no usable replacement relationship was resolved.'
+    }
+    elseif ($null -eq $ClientCoverageFinding) {
+        $reasons += 'Client need and applicability evidence was not supplied; preserve the update.'
+    }
+    elseif ($null -eq $ClientCoverageFinding.Evidence -or
+        -not (Test-WsusRevisionIdentity -Identity $ClientCoverageFinding.Evidence.OriginalRevisionIdentity) -or
+        $ClientCoverageFinding.Evidence.OriginalRevisionIdentity.UpdateId -ne $Metadata.Identity.UpdateId -or
+        $ClientCoverageFinding.Evidence.OriginalRevisionIdentity.RevisionNumber -ne $Metadata.Identity.RevisionNumber) {
+        $reasons += 'Client evidence is not bound to the exact lifecycle update revision; preserve the update.'
+    }
+    elseif ($Metadata.IsSuperseded -and
+        $ClientCoverageFinding.ReplacementCoverageVerified -and
+        -not (Test-WsusSupersedenceRelationshipSet -Metadata $Metadata -CoverageFinding $ClientCoverageFinding)) {
+        $reasons += 'Client coverage was evaluated against a different supersedence relationship set; preserve the update.'
+    }
+    else {
+        $reasons += @($ClientCoverageFinding.Reasons)
+        if ($ClientCoverageFinding.RequiresPreservation) {
+            $reasons += 'Client applicability, reporting freshness, or replacement coverage requires preservation.'
+        }
+        elseif ($Metadata.IsSuperseded -and
+            ($ClientCoverageFinding.ReplacementCoverageRequested -ne $true -or
+                $ClientCoverageFinding.ReplacementCoverageVerified -ne $true)) {
+            $reasons += 'A superseded update requires verified per-client replacement coverage before it can become a retirement candidate.'
+        }
+        elseif ($Metadata.IsSuperseded) {
+            $state = 'Superseded'
+            if ($null -eq $ApprovalDependency -or -not $ApprovalDependency.Satisfied) {
+                $reasons += 'The replacement approval-before-decline dependency is not satisfied.'
+            }
+            else {
+                $preserve = $false
+                $retirementCandidate = $true
+                $reasons += 'Potential retirement candidacy is supported by verified lifecycle, policy, client, and approval evidence; this is not mutation authorization.'
+            }
+        }
+        else {
+            $state = 'Active'
+            $preserve = $false
+            $reasons += 'The update is published and not superseded; lifecycle evaluation does not select a retirement action.'
+        }
+    }
+
+    return [pscustomobject]@{
+        LifecycleState = $state
+        RequiresPreservation = $preserve
+        RetirementCandidate = $retirementCandidate
+        AlreadyDeclined = $alreadyDeclined
+        MutationAuthorized = $false
+        Reasons = @($reasons | Select-Object -Unique)
+        Evidence = @{
+            Metadata = $Metadata
+            ClientCoverage = $ClientCoverageFinding
+            ApprovalRecords = @($ApprovalRecords)
+            ApprovalEvidenceComplete = $ApprovalEvidenceComplete
+            ApprovalDependency = $ApprovalDependency
+        }
+    }
+}
+
+function Get-UpdatePolicyLifecycleFinding {
+    param (
+        [Parameter(Mandatory = $true)]
+        $PolicyFinding,
+        [Parameter(Mandatory = $true)]
+        $LifecycleFinding
+    )
+
+    return [pscustomobject]@{
+        PolicyStatus = $PolicyFinding.Status
+        PolicyReasons = @($PolicyFinding.Reasons)
+        LifecycleState = $LifecycleFinding.LifecycleState
+        LifecycleReasons = @($LifecycleFinding.Reasons)
+        RequiresPreservation = $LifecycleFinding.RequiresPreservation
+        RetirementCandidate = $LifecycleFinding.RetirementCandidate
+        MutationAuthorized = $false
+        Reasons = @($PolicyFinding.Reasons + $LifecycleFinding.Reasons | Select-Object -Unique)
+        Evidence = @{
+            Policy = $PolicyFinding
+            Lifecycle = $LifecycleFinding
+        }
     }
 }
 
