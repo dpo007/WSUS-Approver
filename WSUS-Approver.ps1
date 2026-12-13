@@ -8,9 +8,12 @@
     reads the current subscription after synchronization handling. The internal
     subscription evaluator requires a selected classification and at least one
     selected product (directly or through its family or company). Unresolved
-    metadata and WSUS infrastructure updates are preserved for review. These
-    findings are not update actions or an operational policy simulation. It
-    returns exit code 50 rather than reporting incomplete policy work as success.
+    metadata and WSUS infrastructure updates are preserved for review. The
+    internal category evaluator checks release permissions before host
+    architecture, uses WSUS metadata for bounded catalogue inferences, and
+    preserves uncertainty. This command does not run either evaluator against
+    the catalogue or simulate update policy. It returns exit code 50 rather
+    than reporting incomplete policy work as success.
     It never deletes update metadata or content.
     Requires Windows PowerShell 5.1 Desktop in a 64-bit process and the UpdateServices module.
     Diagnostics are written to the logs directory and to the error stream on failure.
@@ -27,6 +30,11 @@
 .PARAMETER AllowedCategories
     Required architecture permissions: X64, X86, ARM64 or IA64. Preview and Beta
     are optional independent release-type permissions, not architectures.
+    The internal evaluator requires both permissions when both types apply.
+    Host applicability is distinct from a package's binary architecture.
+    Verified architecture-neutral packages do not require a particular host
+    architecture. Unresolved evidence is preserved for review, not accepted
+    as production or neutral. Runtime update processing is still gated.
 
 .PARAMETER AllowedLanguages
     Intended language permissions, defaulting to en-us and en-gb. An explicitly
@@ -101,6 +109,12 @@
     .\WSUS-Approver.ps1 -AllowedCategories X64 -Confirm
 
     Requests native PowerShell confirmation before starting synchronization.
+
+.EXAMPLE
+    .\WSUS-Approver.ps1 -AllowedCategories X64, Beta -NoSync
+
+    Configures X64 host and Beta permissions, not Preview. Skips a new
+    synchronization and still stops at the exit-code-50 policy gate.
 #>
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param (
@@ -611,6 +625,353 @@ function Get-SubscriptionEligibility {
         MatchedCategoryIds = @($matchedIds.Keys | Sort-Object)
         IsInfrastructure = $Metadata.IsInfrastructure
         MissingObject = $Metadata.MissingObject
+    }
+}
+
+function Get-WindowsServicingTitle {
+    param ([string]$Title)
+
+    # A bare "for x64" is accepted only for the OS-specific .NET Framework
+    # servicing form. Application binary labels do not identify host support.
+    $pattern = '^(?:[0-9]{4}-(?:0[1-9]|1[0-2])[ \t]+)?(?<Kind>Cumulative Update(?: Preview)?|Security Update|Security Only Quality Update|Update Rollup)[ \t]+for[ \t]+' +
+        '(?:(?<Framework>\.NET Framework[ \t]+[0-9]+(?:\.[0-9]+){1,2}(?:[ \t]+and[ \t]+[0-9]+(?:\.[0-9]+){1,2})?)[ \t]+for[ \t]+)?' +
+        '(?<Platform>Windows(?:(?:[ \t]+Server)?[ \t]+[0-9]{1,4}(?:\.[0-9]+)?)?|Microsoft server operating system)' +
+        '(?:,?[ \t]+Version[ \t]+(?:[0-9]{2}H[12]|[0-9]{4}))?[ \t]+' +
+        'for[ \t]+(?<Architecture>[\p{L}\p{Nd}_]+)(?<HostSuffix>-based[ \t]+Systems)?' +
+        '(?:[ \t]+(?:\(KB(?<KB>[0-9]{6,8})\)(?:[ \t]+\((?<OsBuild>[0-9]{5}\.[0-9]{1,5})\))?|KB(?<KB>[0-9]{6,8})))?[ \t]*\z'
+    if ($Title -match $pattern -and ($Matches.HostSuffix -or $Matches.Framework) -and
+        (-not $Matches.OsBuild -or ($Matches.HostSuffix -and -not $Matches.Framework))) {
+        return [pscustomobject]@{
+            Kind = $Matches.Kind
+            Platform = $Matches.Platform
+            Architecture = $Matches.Architecture.ToUpperInvariant()
+            KnowledgeBaseArticle = $Matches.KB
+            IsArchitectureSpecificOsServicing = [bool]($Matches.HostSuffix -and -not $Matches.Framework -and $Matches.Platform -ne 'Windows')
+        }
+    }
+}
+
+function Get-CategoryNameHints {
+    param ([string]$Title, [string]$LegacyName)
+
+    $releaseTypes = @()
+    $hostArchitectures = @()
+    foreach ($name in @($Title, $LegacyName)) {
+        if ($name -match '(?<![\p{L}\p{Nd}_])(?:update[ \t]+preview[ \t]+for\b|preview[ \t]+channel\b|\(preview\))') {
+            $releaseTypes += 'Preview'
+        }
+        if ($name -match '(?<![\p{L}\p{Nd}_])(?:update[ \t]+beta[ \t]+for\b|beta[ \t]+channel\b|\(beta\))') {
+            $releaseTypes += 'Beta'
+        }
+
+        $servicing = Get-WindowsServicingTitle -Title $name
+        if ($null -ne $servicing) {
+            $hostArchitectures += $servicing.Architecture
+        }
+    }
+
+    return @{
+        ReleaseTypes = @($releaseTypes | Select-Object -Unique)
+        HostArchitectures = @($hostArchitectures | Select-Object -Unique)
+    }
+}
+
+function Get-WsusUpdateCategoryMetadata {
+    param ($Update, $ClassificationId)
+
+    $id = $Update.Id
+    $title = [string]$Update.Title
+    $legacyName = [string]$Update.LegacyName
+    $source = [string]$Update.UpdateSource
+    $articles = @($Update.KnowledgebaseArticles | Where-Object { $_ -match '^[0-9]{6,8}$' })
+    $servicing = Get-WindowsServicingTitle -Title $title
+
+    $titleArticle = $servicing.KnowledgeBaseArticle
+    $applicationSecurityTitle = $title -match (
+        '^Security Update for Microsoft (?:Office [0-9]{4} \(KB(?<KB>[0-9]{6,8})\) (?:32|64)-Bit Edition|' +
+        'Visual C\+\+ [0-9]{4}(?: Service Pack [0-9]+)? Redistributable Package \(KB(?<KB>[0-9]{6,8})\))$'
+    )
+    if ($applicationSecurityTitle) {
+        $titleArticle = $Matches.KB
+    }
+
+    $hasMatchingArticle = $titleArticle -and $titleArticle -in $articles
+    $inferredRelease = $null
+    if ($source -eq 'MicrosoftUpdate') {
+        # Published WSUS classification GUIDs, not localized display titles.
+        $security = [guid]'0fa1201d-4330-4fa8-8ae9-b877473b6441'
+        $updates = [guid]'cd5ffd1e-e932-4e3a-bf74-18bf0b1bbd83'
+        $rollups = [guid]'28bc880e-0592-4cbf-8f95-c79b17911d5f'
+
+        if ($ClassificationId -eq $updates -and $title -match '^Microsoft Edge-Beta Channel Version [0-9]+ Update for (?:X64|X86|ARM64) based Editions \(Build [0-9]+(?:\.[0-9]+){3}\)$') {
+            $inferredRelease = 'Beta'
+        }
+        elseif ($hasMatchingArticle) {
+            if ($servicing.Kind -eq 'Cumulative Update Preview' -and $ClassificationId -in @($updates, $rollups)) {
+                $inferredRelease = 'Preview'
+            }
+            elseif ($ClassificationId -eq $security -and ($applicationSecurityTitle -or
+                ($servicing.Platform -ne 'Windows' -and $servicing.Kind -in @('Cumulative Update', 'Security Update', 'Security Only Quality Update')))) {
+                $inferredRelease = 'Production'
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        UpdateId = $id.UpdateId
+        RevisionNumber = $id.RevisionNumber
+        Title = $title
+        LegacyName = $legacyName
+        UpdateSource = $source
+        ClassificationId = $ClassificationId
+        KnowledgeBaseArticles = $articles
+        TitleArticle = $titleArticle
+        HasMatchingArticle = $hasMatchingArticle
+        TitleHostArchitecture = $servicing.Architecture
+        IsArchitectureSpecificOsServicing = $servicing.IsArchitectureSpecificOsServicing
+        InferredReleaseType = $inferredRelease
+    }
+}
+
+function Get-CategoryEligibility {
+    param (
+        [hashtable]$Policy,
+        [string]$Title,
+        [string]$LegacyName,
+        [hashtable]$VerifiedMetadata = @{},
+        [string]$InferredReleaseType,
+        [bool]$AllowHostNameHints = $true,
+        [switch]$AllowCatalogueHostExclusion
+    )
+
+    $knownArchitectures = @('X64', 'X86', 'ARM64', 'IA64')
+    $allowedArchitectures = @($Policy.Categories | Where-Object { $_ -in $knownArchitectures })
+    if (-not $allowedArchitectures) {
+        throw 'Category eligibility requires a policy with at least one supported architecture.'
+    }
+
+    $nameHints = Get-CategoryNameHints -Title $Title -LegacyName $LegacyName
+    $releaseTypes = @(foreach ($type in $VerifiedMetadata.ReleaseTypes) { $type })
+    $hostArchitectures = @(foreach ($architecture in $VerifiedMetadata.HostArchitectures) { $architecture })
+    $releaseSource = 'Unresolved'
+    $hostSource = 'Unresolved'
+    $reasons = @()
+    $uncertain = $false
+    $excluded = $false
+
+    if ($null -ne $VerifiedMetadata -and $VerifiedMetadata.ContainsKey('ReleaseTypes')) {
+        $releaseSource = 'Verified'
+        if ($InferredReleaseType -and $InferredReleaseType -notin $releaseTypes) {
+            $reasons += 'Catalogue release inference conflicts with the verified release types.'
+            $uncertain = $true
+        }
+    }
+    elseif ($InferredReleaseType) {
+        $releaseTypes = @($InferredReleaseType)
+        $releaseSource = 'CatalogueInference'
+    }
+
+    $unknownReleaseTypes = @($releaseTypes | Where-Object { $_ -isnot [string] -or $_ -notin @('Production', 'Preview', 'Beta') })
+    $conflictingReleaseTypes = 'Production' -in $releaseTypes -and ($releaseTypes -contains 'Preview' -or $releaseTypes -contains 'Beta')
+    if ($releaseTypes.Count -eq 0) {
+        $reasons += 'Release type is unverified; update names do not establish production or a complete release classification.'
+        $uncertain = $true
+    }
+    elseif ($unknownReleaseTypes.Count -gt 0 -or $conflictingReleaseTypes) {
+        $reasons += 'Verified release metadata contains unknown or conflicting release types.'
+        $uncertain = $true
+    }
+    elseif ($nameHints.ReleaseTypes | Where-Object { $_ -notin $releaseTypes }) {
+        $reasons += 'A release-type name hint conflicts with the release evidence.'
+        $uncertain = $true
+    }
+
+    foreach ($permission in @('Preview', 'Beta')) {
+        if (($permission -in $releaseTypes -or $permission -in $nameHints.ReleaseTypes) -and $permission -notin $Policy.Categories) {
+            $reasons += ('Release evidence indicates {0}, but {0} permission is not allowed.' -f $permission)
+            $excluded = $true
+        }
+    }
+
+    # Evaluate host evidence even when release filtering failed so a future
+    # consumer cannot mistake a known release mismatch for safe declination.
+    $knownHostValues = $knownArchitectures + 'Neutral'
+    $unknownHostValues = @($hostArchitectures | Where-Object { $_ -isnot [string] -or $_ -notin $knownHostValues })
+    $neutral = 'Neutral' -in $hostArchitectures
+    $matchingArchitectures = @($allowedArchitectures | Where-Object { $_ -in $hostArchitectures })
+
+    if ($unknownHostValues.Count -gt 0 -or ($neutral -and ($hostArchitectures | Where-Object { $_ -ne 'Neutral' }))) {
+        $reasons += 'Verified host metadata contains unknown or conflicting architectures.'
+        $uncertain = $true
+    }
+    elseif ($hostArchitectures.Count -gt 0) {
+        $hostSource = 'Verified'
+        if ($nameHints.HostArchitectures | Where-Object { $_ -notin $hostArchitectures }) {
+            $reasons += 'A host architecture name hint conflicts with the verified host applicability.'
+            $uncertain = $true
+        }
+        if ($neutral) {
+            $reasons += 'Verified architecture-neutral package.'
+        }
+        elseif ($matchingArchitectures.Count -gt 0) {
+            $reasons += ('Verified host applicability matches: {0}.' -f ($matchingArchitectures -join ', '))
+        }
+        else {
+            $reasons += 'No verified supported host architecture is allowed.'
+            $excluded = $true
+        }
+    }
+    elseif ($AllowHostNameHints -and ($null -eq $VerifiedMetadata -or -not $VerifiedMetadata.ContainsKey('HostArchitectures')) -and
+        $nameHints.HostArchitectures.Count -eq 1 -and
+        ($nameHints.HostArchitectures[0] -in $allowedArchitectures -or
+            ($AllowCatalogueHostExclusion -and $nameHints.HostArchitectures[0] -in $knownArchitectures))) {
+        $catalogueArchitecture = $nameHints.HostArchitectures[0]
+        $hostSource = 'CatalogueInference'
+        if ($catalogueArchitecture -in $allowedArchitectures) {
+            $matchingArchitectures = $nameHints.HostArchitectures
+            $reasons += ('An explicit host name hint matches: {0}.' -f $catalogueArchitecture)
+        }
+        else {
+            $reasons += ('Corroborated Windows OS servicing host {0} is not allowed by the architecture policy.' -f $catalogueArchitecture)
+            $excluded = $true
+        }
+    }
+    else {
+        $reasons += 'Host applicability is unresolved; name hints cannot establish neutrality or exclude other architectures.'
+        $uncertain = $true
+    }
+
+    $status = 'Eligible'
+    if ($uncertain) {
+        $status = 'Indeterminate'
+    }
+    elseif ($excluded) {
+        $status = 'Ineligible'
+    }
+
+    return New-PolicyFinding -Status $status -Reasons $reasons -Evidence @{
+        ReleaseTypes = $releaseTypes
+        HostArchitectures = $hostArchitectures
+        PackageArchitectures = $VerifiedMetadata.PackageArchitectures
+        NameHints = $nameHints
+        MatchingArchitectures = $matchingArchitectures
+        ReleaseSource = $releaseSource
+        HostSource = $hostSource
+    }
+}
+
+function Test-WsusRevisionIdentity {
+    param ($Identity)
+
+    return $Identity.UpdateId -is [guid] -and $Identity.UpdateId -ne [guid]::Empty -and
+        $Identity.RevisionNumber -is [int] -and $Identity.RevisionNumber -gt 0
+}
+
+function Get-WsusUpdateCategoryEligibility {
+    param ($Update, $ClassificationId, [hashtable]$Policy, [hashtable]$VerifiedMetadata)
+
+    $catalogue = Get-WsusUpdateCategoryMetadata -Update $Update -ClassificationId $ClassificationId
+    $bindingIssue = $null
+    $boundMetadata = $null
+    if (-not (Test-WsusRevisionIdentity -Identity $catalogue)) {
+        $bindingIssue = 'The WSUS update GUID or concrete revision is unavailable.'
+    }
+    elseif ($null -ne $VerifiedMetadata) {
+        if (-not (Test-WsusRevisionIdentity -Identity $VerifiedMetadata)) {
+            $bindingIssue = 'Verified category metadata has no valid update GUID and concrete revision.'
+        }
+        elseif ($VerifiedMetadata.UpdateId -ne $catalogue.UpdateId -or $VerifiedMetadata.RevisionNumber -ne $catalogue.RevisionNumber) {
+            $bindingIssue = 'Verified category metadata does not match the WSUS update GUID and revision.'
+        }
+        else {
+            $boundMetadata = $VerifiedMetadata
+        }
+    }
+
+    $allowHostHint = $catalogue.UpdateSource -eq 'MicrosoftUpdate' -and
+        $catalogue.HasMatchingArticle -and [bool]$catalogue.TitleHostArchitecture
+    $bundleStatus = 'NotChecked'
+    $bundleIssue = $null
+    $missingObject = $null
+
+    # A positive host hint does not establish an exhaustive host set. Only
+    # a corroborated OS servicing title with no bundled children can exclude.
+    if (-not $bindingIssue -and $allowHostHint -and $catalogue.IsArchitectureSpecificOsServicing -and
+        $catalogue.InferredReleaseType -and $catalogue.TitleHostArchitecture -in @('X64', 'X86', 'ARM64', 'IA64') -and
+        $catalogue.TitleHostArchitecture -notin $Policy.Categories -and
+        ($null -eq $boundMetadata -or -not $boundMetadata.ContainsKey('HostArchitectures'))) {
+        $bundledUpdates = $null
+        try {
+            $bundledUpdates = $Update.GetRelatedUpdates('UpdatesBundledByThisUpdate')
+        }
+        catch {
+            $cause = $_.Exception.GetBaseException()
+            if ($cause.GetType().FullName -ne 'Microsoft.UpdateServices.Administration.WsusObjectNotFoundException') {
+                throw
+            }
+            $missingObject = [pscustomobject]@{ Read = 'bundled child updates'; Message = $cause.Message }
+        }
+
+        if ($missingObject) {
+            $bundleStatus = 'Unresolved'
+            $bundleIssue = 'A WSUS object was not found while reading bundled child updates; preserve for review.'
+        }
+        elseif ($bundledUpdates -isnot [System.Collections.IList]) {
+            $bundleStatus = 'Unresolved'
+            $bundleIssue = 'WSUS did not return a bundled child update collection; preserve for review.'
+        }
+        elseif ($bundledUpdates.Count -gt 0) {
+            $bundleStatus = 'HasChildren'
+            $bundleIssue = 'The update bundles child updates; the title does not establish all supported hosts.'
+        }
+        else {
+            $bundleStatus = 'NoChildren'
+        }
+    }
+
+    $finding = Get-CategoryEligibility -Policy $Policy -Title $catalogue.Title -LegacyName $catalogue.LegacyName `
+        -VerifiedMetadata $boundMetadata -InferredReleaseType $catalogue.InferredReleaseType `
+        -AllowHostNameHints:$allowHostHint -AllowCatalogueHostExclusion:($bundleStatus -eq 'NoChildren')
+    $finding.Evidence.Catalogue = $catalogue
+    $finding.Evidence.BundleStatus = $bundleStatus
+    $finding.Evidence.MissingObject = $missingObject
+    $readIssues = @($bindingIssue, $bundleIssue | Where-Object { $_ })
+    if ($readIssues.Count -gt 0) {
+        return New-PolicyFinding -Status 'Indeterminate' -Reasons ($readIssues + $finding.Reasons) -Evidence $finding.Evidence
+    }
+
+    return $finding
+}
+
+function Get-UpdatePolicyEligibility {
+    param (
+        $Update,
+        [hashtable]$Selection,
+        [hashtable]$Policy,
+        [hashtable]$VerifiedCategoryMetadata
+    )
+
+    $subscriptionMetadata = Get-WsusUpdateSubscriptionMetadata -Update $Update -Selection $Selection
+    $subscription = Get-SubscriptionEligibility -Selection $Selection -Metadata $subscriptionMetadata
+    if ($null -ne $subscriptionMetadata.MissingObject) {
+        $category = New-PolicyFinding -Status 'Indeterminate' -Reasons 'Category reads were skipped because a WSUS object was missing.' -Evidence @{}
+    }
+    else {
+        $category = Get-WsusUpdateCategoryEligibility -Update $Update -ClassificationId $subscriptionMetadata.ClassificationId `
+            -Policy $Policy -VerifiedMetadata $VerifiedCategoryMetadata
+    }
+
+    $status = 'Eligible'
+    if ('Indeterminate' -in @($subscription.Status, $category.Status)) {
+        $status = 'Indeterminate'
+    }
+    elseif ('Ineligible' -in @($subscription.Status, $category.Status)) {
+        $status = 'Ineligible'
+    }
+
+    return New-PolicyFinding -Status $status -Reasons ($subscription.Reasons + $category.Reasons) -Evidence @{
+        Subscription = $subscription
+        Category = $category
     }
 }
 
