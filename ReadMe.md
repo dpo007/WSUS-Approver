@@ -26,6 +26,11 @@ PowerShell error stream. If the log cannot be created or written, diagnostics
 fall back to standard error; ensure the account running the script can write to
 the `logs` directory.
 
+After successful log initialization, the script attempts to remove its own
+per-execution logs with a last-write time older than 30 days. Other filenames
+and directories are left untouched. Cleanup failures are reported but do not
+stop the run or replace its exit code. Legacy rotating logs are not removed.
+
 WSUS connection and permission checks use the `UpdateServices` module and
 read-only server operations. The script does not perform a write to test
 permissions. For access failures, use an account with the required WSUS
@@ -70,8 +75,6 @@ script's own configuration validation.
 
 ✅ Added **structured help comments** (`.SYNOPSIS`, `.DESCRIPTION`, `.PARAMETER`, `.EXAMPLE`, `.NOTES`)
 
-✅ Introduced **debug values section** for easier testing
-
 ✅ Enhanced code readability with **better modularization**
 
 ### **2️⃣ New & Improved Parameters**
@@ -86,7 +89,7 @@ script's own configuration validation.
 
 ✅ **Timestamped logging** with **colored console output** for better readability
 
-✅ Logs written to a **rotating log file** (`wsus-approver_Day_Hour.log`)
+✅ A unique log per run with **30-day best-effort retention**
 
 ✅ More structured logging for **debugging and traceability**
 
@@ -117,7 +120,7 @@ script's own configuration validation.
 | `-UseSSL` | Enables SSL for WSUS connection |
 | `-NoSync` | Prevents synchronization before processing updates |
 | `-Reset` | Includes previously declined updates in processing; does not delete update metadata |
-| `-DryRun` | Runs in dry-run mode (no actual changes made) |
+| `-DryRun` | Skips update changes; synchronization can still start |
 | `-DeclineOnly` | Only declines updates, skipping approvals |
 | `-IncludeUpgrades` | Includes "Upgrades" classification in approvals |
 | `-DeclineIA64` | Declines IA64 updates (default: `true`) |
@@ -127,6 +130,9 @@ script's own configuration validation.
 | `-DeclinePreview` | Declines preview updates (default: `true`) |
 | `-DeclineBeta` | Declines beta updates (default: `true`) |
 | `-RestrictToLanguages` | Limits updates to specific languages/locales (default: en-us, en-gb). If empty, all language versions of an update will be approved. |
+
+`-DryRun` skips update changes but can still start synchronization. Use
+`-NoSync` as well to prevent a new synchronization.
 
 ## 🔧 How to Use
 

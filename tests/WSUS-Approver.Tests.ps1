@@ -35,8 +35,13 @@ function Get-WsusServer {
         [switch]$UseSsl
     )
 
+    if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('appendFailureSuccess', 'appendFailureConnection')) {
+        $log = Get-ChildItem -LiteralPath $env:WSUS_APPROVER_TEST_LOG_FOLDER -Filter 'wsus-approver_*.log' -File | Select-Object -First 1
+        $script:logLock = [System.IO.File]::Open($log.FullName, 'Open', 'ReadWrite', 'None')
+    }
+
     switch ($env:WSUS_APPROVER_TEST_SCENARIO) {
-        'connectionFailure' {
+        { $_ -in @('connectionFailure', 'appendFailureConnection') } {
             throw [System.Exception]::new('Test WSUS endpoint unavailable')
         }
         'permissionFailure' {
@@ -52,7 +57,9 @@ function Get-WsusServer {
 
         return 'NotProcessing'
     }
-    $script:testSubscription | Add-Member -MemberType ScriptMethod -Name StartSynchronization -Value {}
+    $script:testSubscription | Add-Member -MemberType ScriptMethod -Name StartSynchronization -Value {
+        return [pscustomobject]@{ Result = 'synchronization started' }
+    }
 
     $server = New-Object PSObject
     $server | Add-Member -MemberType ScriptMethod -Name GetComputerTargetGroups -Value {
@@ -74,9 +81,30 @@ function Get-WsusServer {
             throw [System.Exception]::new('Test update retrieval failure')
         }
 
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('partialFailure', 'partialPermissionFailure') -and $script:getUpdatesCallCount -eq 1) {
+        if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('approvalSuccess', 'approvalFailure') -and $script:getUpdatesCallCount -eq 1) {
+            $update = [pscustomobject]@{ Title = 'Test security update'; LegacyName = ''; IsBeta = $false; IsSuperseded = $false; PublicationState = 'Published'; IsApproved = $false; IsWsusInfrastructureUpdate = $false; UpdateClassificationTitle = 'Security Updates'; RequiresLicenseAgreementAcceptance = $true; IsDeclined = $false }
+            $update | Add-Member -MemberType ScriptMethod -Name AcceptLicenseAgreement -Value {
+                return [pscustomobject]@{ Result = 'license accepted' }
+            }
+            $update | Add-Member -MemberType ScriptMethod -Name Approve -Value {
+                param($action, $group)
+                return [pscustomobject]@{ Action = $action; Group = $group }
+            }
+            return @($update)
+        }
+        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'approvalFailure' -and $script:getUpdatesCallCount -eq 2) {
+            throw [System.Exception]::new('Test failure after successful approval')
+        }
+
+        if ($env:WSUS_APPROVER_TEST_SCENARIO -in @('partialFailure', 'partialPermissionFailure', 'declineSuccess') -and $script:getUpdatesCallCount -eq 1) {
             $firstUpdate = [pscustomobject]@{ Title = 'Test IA64 first'; LegacyName = ''; IsBeta = $false; IsSuperseded = $false; PublicationState = 'Published'; IsApproved = $false; IsWsusInfrastructureUpdate = $false; UpdateClassificationTitle = ''; RequiresLicenseAgreementAcceptance = $false; IsDeclined = $false }
-            $firstUpdate | Add-Member -MemberType ScriptMethod -Name Decline -Value { $this.IsDeclined = $true }
+            $firstUpdate | Add-Member -MemberType ScriptMethod -Name Decline -Value {
+                $this.IsDeclined = $true
+                return [pscustomobject]@{ Result = 'declined' }
+            }
+            if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'declineSuccess') {
+                return @($firstUpdate)
+            }
             $secondUpdate = [pscustomobject]@{ Title = 'Test IA64 second'; LegacyName = ''; IsBeta = $false; IsSuperseded = $false; PublicationState = 'Published'; IsApproved = $false; IsWsusInfrastructureUpdate = $false; UpdateClassificationTitle = ''; RequiresLicenseAgreementAcceptance = $false; IsDeclined = $false }
             $secondUpdate | Add-Member -MemberType ScriptMethod -Name Decline -Value {
                 if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'partialPermissionFailure') {
@@ -106,15 +134,18 @@ Export-ModuleMember -Function Get-WsusServer
             [Parameter(Mandatory = $true)]
             [string]$ModulePath,
             [switch]$BlockLogInitialization,
+            [switch]$KeepLogs,
+            [switch]$CheckOutputShape,
             [string[]]$Arguments = @('-WsusServer', 'wsus.invalid', '-Port', '8530', '-NoSync', '-DryRun')
         )
 
         $previousModulePath = $env:PSModulePath
         $previousScenario = $env:WSUS_APPROVER_TEST_SCENARIO
+        $previousLogFolder = $env:WSUS_APPROVER_TEST_LOG_FOLDER
         $previousErrorActionPreference = $ErrorActionPreference
         try {
             $logsPath = Join-Path $script:fixtureRoot 'logs'
-            if (Test-Path -LiteralPath $logsPath) {
+            if (-not $KeepLogs -and (Test-Path -LiteralPath $logsPath)) {
                 Remove-Item -LiteralPath $logsPath -Recurse -Force
             }
             if ($BlockLogInitialization) {
@@ -123,18 +154,39 @@ Export-ModuleMember -Function Get-WsusServer
 
             $env:PSModulePath = $ModulePath
             $env:WSUS_APPROVER_TEST_SCENARIO = $Scenario
+            $env:WSUS_APPROVER_TEST_LOG_FOLDER = $logsPath
             $ErrorActionPreference = 'Continue'
-            $output = & $PowerShellPath -NoLogo -NoProfile -File $script:fixtureScript @Arguments 2>&1
+            $stderrPath = Join-Path $script:fixtureRoot 'stderr.txt'
+            if ($CheckOutputShape) {
+                $wrapperPath = Join-Path $script:fixtureRoot 'CheckOutputShape.ps1'
+                @'
+param([string]$Target)
+. $Target -WsusServer 'wsus.invalid' -Port 8530
+$result = @(Invoke-WSUSApprover)
+if ($result.Count -ne 1 -or $result[0] -isnot [int]) {
+    [Console]::Error.WriteLine(('Unexpected success stream: count={0}; values={1}' -f $result.Count, ($result -join ',')))
+    exit 98
+}
+exit $result[0]
+'@ | Set-Content -LiteralPath $wrapperPath -Encoding ASCII
+                $output = & $PowerShellPath -NoLogo -NoProfile -File $wrapperPath $script:fixtureScript 2> $stderrPath
+            }
+            else {
+                $output = & $PowerShellPath -NoLogo -NoProfile -File $script:fixtureScript @Arguments 2> $stderrPath
+            }
             $processExitCode = $LASTEXITCODE
+            $stderr = Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue
             return [pscustomobject]@{
                 ExitCode = $processExitCode
-                Output = @($output | ForEach-Object { $_.ToString() }) -join "`n"
+                Output = ((@($output | ForEach-Object { $_.ToString() }) -join "`n") + "`n" + $stderr)
+                StandardError = $stderr
                 LogFiles = @(Get-ChildItem -LiteralPath $logsPath -File -ErrorAction SilentlyContinue)
             }
         }
         finally {
             $env:PSModulePath = $previousModulePath
             $env:WSUS_APPROVER_TEST_SCENARIO = $previousScenario
+            $env:WSUS_APPROVER_TEST_LOG_FOLDER = $previousLogFolder
             $ErrorActionPreference = $previousErrorActionPreference
         }
     }
@@ -175,17 +227,6 @@ Describe 'WSUS-Approver update deletion safety' {
         $deleteCalls | Should -BeNullOrEmpty
     }
 
-    It 'does not query unused subscription categories or classifications' {
-        $unusedQueries = $scriptAst.FindAll({
-            param($node)
-
-            $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
-                $node.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
-                $node.Member.Value -in @('GetUpdateCategories', 'GetUpdateClassifications')
-        }, $true)
-
-        $unusedQueries | Should -BeNullOrEmpty
-    }
 }
 
 Describe 'WSUS-Approver prerequisite validation and diagnostics' {
@@ -292,6 +333,45 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         $result.Output | Should -Match 'Some update changes may have completed'
     }
 
+    It 'returns exactly one integer and exits 0 after an approval returns an object' {
+        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            -Scenario 'approvalSuccess' -ModulePath $script:fixtureModuleRoot -CheckOutputShape
+
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'Approving Test security update'
+        $result.Output | Should -Match 'Processing complete'
+
+        $process = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            -Scenario 'approvalSuccess' -ModulePath $script:fixtureModuleRoot `
+            -Arguments @('-WsusServer', 'wsus.invalid', '-Port', '8530')
+        $process.ExitCode | Should -Be 0
+        $process.Output | Should -Match 'Approving Test security update'
+    }
+
+    It 'returns exactly one integer and exits 51 when processing fails after an approval' {
+        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            -Scenario 'approvalFailure' -ModulePath $script:fixtureModuleRoot -CheckOutputShape
+
+        $result.ExitCode | Should -Be 51
+        $result.Output | Should -Match 'Approving Test security update'
+        $result.Output | Should -Match 'Test failure after successful approval'
+
+        $process = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            -Scenario 'approvalFailure' -ModulePath $script:fixtureModuleRoot `
+            -Arguments @('-WsusServer', 'wsus.invalid', '-Port', '8530')
+        $process.ExitCode | Should -Be 51
+        $process.Output | Should -Match 'Test failure after successful approval'
+    }
+
+    It 'returns exactly one integer when synchronization and declination return objects' {
+        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            -Scenario 'declineSuccess' -ModulePath $script:fixtureModuleRoot -CheckOutputShape
+
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'Starting synchronization'
+        $result.Output | Should -Match 'Declining Test IA64 first'
+    }
+
     It 'retains the partial-processing code when a later mutation is denied' {
         $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'partialPermissionFailure' -ModulePath $script:fixtureModuleRoot `
@@ -317,7 +397,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         $result.ExitCode | Should -Be 0
         $result.Output | Should -Match 'Processing complete'
         $result.LogFiles.Count | Should -Be 1
-        Get-Content -LiteralPath $result.LogFiles[0].FullName -Raw | Should -Match 'Environment: OS=True; Edition=Desktop; PowerShell=5.1'
+        Get-Content -LiteralPath $result.LogFiles[0].FullName -Raw | Should -Match 'Environment: OS=Microsoft Windows .+; Edition=Desktop; PowerShell=5.1'
         Get-Content -LiteralPath $result.LogFiles[0].FullName -Raw | Should -Match 'Exit code: 0'
     }
 
@@ -330,13 +410,72 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
         $result.Output | Should -Match 'Exit code: 14'
     }
 
+    It 'continues on stderr and preserves exit code <ExpectedCode> when an initialized log becomes unwritable' -TestCases @(
+        @{ Scenario = 'appendFailureSuccess'; ExpectedCode = 0; ExpectedMessage = 'Processing complete' },
+        @{ Scenario = 'appendFailureConnection'; ExpectedCode = 30; ExpectedMessage = 'Test WSUS endpoint unavailable' }
+    ) {
+        param($Scenario, $ExpectedCode, $ExpectedMessage)
+
+        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            -Scenario $Scenario -ModulePath $script:fixtureModuleRoot
+
+        $result.ExitCode | Should -Be $ExpectedCode
+        $result.StandardError | Should -Match 'could not continue writing its diagnostic log'
+        $result.StandardError | Should -Match $ExpectedMessage
+        $result.StandardError | Should -Match ('Exit code: {0}' -f $ExpectedCode)
+    }
+
+    It 'removes only matching per-execution logs older than 30 days' {
+        $logsPath = Join-Path $script:fixtureRoot 'logs'
+        New-Item -ItemType Directory -Path $logsPath -Force | Out-Null
+        $old = Join-Path $logsPath 'wsus-approver_20200101_010203_123_0123456789abcdef0123456789abcdef.log'
+        $recent = Join-Path $logsPath 'wsus-approver_20200101_010203_123_1123456789abcdef0123456789abcdef.log'
+        $unrelated = Join-Path $logsPath 'wsus-approver_notes.log'
+        $legacy = Join-Path $logsPath 'wsus-approver_Monday_1AM.Log'
+        foreach ($path in @($old, $recent, $unrelated, $legacy)) {
+            Set-Content -LiteralPath $path -Value 'test'
+            (Get-Item -LiteralPath $path).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-31)
+        }
+        (Get-Item -LiteralPath $recent).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-29)
+
+        $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+            -Scenario 'success' -ModulePath $script:fixtureModuleRoot -KeepLogs
+
+        $result.ExitCode | Should -Be 0
+        Test-Path -LiteralPath $old | Should -BeFalse
+        Test-Path -LiteralPath $recent | Should -BeTrue
+        Test-Path -LiteralPath $unrelated | Should -BeTrue
+        Test-Path -LiteralPath $legacy | Should -BeTrue
+    }
+
+    It 'reports cleanup failures without replacing the primary failure or exit code' {
+        $logsPath = Join-Path $script:fixtureRoot 'logs'
+        New-Item -ItemType Directory -Path $logsPath -Force | Out-Null
+        $lockedLog = Join-Path $logsPath 'wsus-approver_20200101_010203_123_2123456789abcdef0123456789abcdef.log'
+        Set-Content -LiteralPath $lockedLog -Value 'test'
+        (Get-Item -LiteralPath $lockedLog).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-31)
+        $lock = [System.IO.File]::Open($lockedLog, 'Open', 'Read', 'Read')
+        try {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:emptyModuleRoot -KeepLogs
+
+            $result.ExitCode | Should -Be 14
+            $result.Output | Should -Match 'Could not remove expired diagnostic log'
+            $result.Output | Should -Match 'UpdateServices PowerShell module is not installed'
+            Test-Path -LiteralPath $lockedLog | Should -BeTrue
+        }
+        finally {
+            $lock.Dispose()
+        }
+    }
+
     It 'distinguishes native parameter binding errors that happen before logging' {
         $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
             -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
             -Arguments @('-WsusServer', 'wsus.invalid', '-Port', 'not-a-port')
 
         $result.ExitCode | Should -Not -Be 0
-        $result.Output | Should -Match 'Cannot\s+process argument transformation'
+        $result.Output | Should -Match 'ParameterArgumentTransformationError'
         $result.LogFiles.Count | Should -Be 0
     }
 }

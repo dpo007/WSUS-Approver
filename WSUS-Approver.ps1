@@ -26,7 +26,7 @@
     Include previously declined updates in processing; this does not delete update metadata.
 
 .PARAMETER DryRun
-    Perform a dry run without making any changes.
+    Skip update changes. Synchronization may still start unless NoSync is also specified.
 
 .PARAMETER DeclineOnly
     Only decline updates, do not approve any. Declining does not delete update metadata or content.
@@ -57,6 +57,7 @@
 
 .NOTES
     The script logs its actions to a uniquely named log file in the 'logs' directory under its root.
+    Its per-execution logs older than 30 days are removed on a best-effort basis at startup.
     Superseded and expired updates are declined after new updates are approved.
     This script does not delete update metadata or content, perform database maintenance, or run cleanup tools.
     Declining an update does not guarantee that WSUS will immediately clean it up.
@@ -139,6 +140,7 @@ function Log {
 function Get-RuntimeInformation {
     return @{
         IsWindows = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
+        OSDescription = [System.Environment]::OSVersion.VersionString
         Edition = [string]$PSVersionTable.PSEdition
         Version = [version]$PSVersionTable.PSVersion
         Is64Bit = [System.Environment]::Is64BitProcess
@@ -248,6 +250,27 @@ function Start-DiagnosticLogging {
     }
 }
 
+function Remove-ExpiredDiagnosticLogs {
+    try {
+        $cutoff = [DateTime]::UtcNow.AddDays(-30)
+        $logFiles = Get-ChildItem -LiteralPath $script:logFolder -Filter 'wsus-approver_*.log' -File -ErrorAction Stop
+        foreach ($file in $logFiles) {
+            if ($file.Name -match '^wsus-approver_\d{8}_\d{6}_\d{3}_[0-9a-f]{32}\.log$' -and
+                $file.FullName -ne $script:logFile -and $file.LastWriteTimeUtc -lt $cutoff) {
+                try {
+                    $null = Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
+                }
+                catch {
+                    Log ('Could not remove expired diagnostic log "{0}": {1}' -f $file.FullName, $_.Exception.Message) -ForegroundColor Yellow
+                }
+            }
+        }
+    }
+    catch {
+        Log ('Could not enumerate diagnostic logs for retention: {0}' -f $_.Exception.Message) -ForegroundColor Yellow
+    }
+}
+
 function Write-FailureDiagnostic {
     param (
         [Parameter(Mandatory = $true)]
@@ -294,8 +317,11 @@ function Invoke-WSUSApprover {
     try {
         $runtime = Get-RuntimeInformation
         Log ('Environment: OS={0}; Edition={1}; PowerShell={2}; 64-bit process={3}' -f
-            $runtime.IsWindows, $runtime.Edition, $runtime.Version, $runtime.Is64Bit)
+            $runtime.OSDescription, $runtime.Edition, $runtime.Version, $runtime.Is64Bit)
         Log ('Diagnostic log: {0}' -f $script:logFile)
+        if ($script:diagnosticsLogAvailable) {
+            Remove-ExpiredDiagnosticLogs
+        }
 
         $runtimeResult = Test-RuntimePrerequisites -Runtime $runtime
         if ($runtimeResult.ExitCode -ne 0) {
@@ -312,7 +338,7 @@ function Invoke-WSUSApprover {
         }
 
         try {
-            Import-Module UpdateServices -ErrorAction Stop
+            $null = Import-Module UpdateServices -ErrorAction Stop
         }
         catch {
             throw (New-ExitCodeException -ExitCode 15 -Message 'The UpdateServices PowerShell module could not be imported.' -InnerException $_.Exception)
@@ -365,7 +391,7 @@ function Invoke-WSUSApprover {
 
         #region Output script parameter choices
         if ($DryRun) {
-            Log ('{0} DryRun flag set, no changes will be made.' -f [char]0x2713) -ForegroundColor Yellow
+            Log ('{0} DryRun flag set, no update changes will be made.' -f [char]0x2713) -ForegroundColor Yellow
         }
 
         if ($NoSync) {
@@ -388,7 +414,7 @@ function Invoke-WSUSApprover {
         $script:currentStage = 'synchronization'
         if (-not $NoSync -and $subscription.GetSynchronizationStatus() -eq 'NotProcessing') {
             Log 'Starting synchronization...'
-            $subscription.StartSynchronization()
+            $null = $subscription.StartSynchronization()
         }
 
         while ($subscription.GetSynchronizationStatus() -ne 'NotProcessing') {
@@ -411,43 +437,43 @@ function Invoke-WSUSApprover {
             switch ($true) {
                 { $DeclineIA64 -and ($update.Title -match 'ia64|itanium' -or $update.LegacyName -match 'ia64|itanium') } {
                     Log ('Declining {0} [ia64]' -f $update.Title) -ForegroundColor Red
-                    if (-not $DryRun) { $script:mutationAttempted = $true; $update.Decline() }
+                    if (-not $DryRun) { $script:mutationAttempted = $true; $null = $update.Decline() }
                     break
                 }
 
                 { $DeclineARM64 -and $update.Title -match 'arm64' } {
                     Log ('Declining {0} [arm64]' -f $update.Title) -ForegroundColor Red
-                    if (-not $DryRun) { $script:mutationAttempted = $true; $update.Decline() }
+                    if (-not $DryRun) { $script:mutationAttempted = $true; $null = $update.Decline() }
                     break
                 }
 
                 { $DeclineX86 -and $update.Title -match 'x86' } {
                     Log ('Declining {0} [x86]' -f $update.Title) -ForegroundColor Red
-                    if (-not $DryRun) { $script:mutationAttempted = $true; $update.Decline() }
+                    if (-not $DryRun) { $script:mutationAttempted = $true; $null = $update.Decline() }
                     break
                 }
 
                 { $DeclineX64 -and $update.Title -match 'x64' } {
                     Log ('Declining {0} [x64]' -f $update.Title) -ForegroundColor Red
-                    if (-not $DryRun) { $script:mutationAttempted = $true; $update.Decline() }
+                    if (-not $DryRun) { $script:mutationAttempted = $true; $null = $update.Decline() }
                     break
                 }
 
                 { $DeclinePreview -and $update.Title -match 'preview' } {
                     Log ('Declining {0} [preview]' -f $update.Title) -ForegroundColor Red
-                    if (-not $DryRun) { $script:mutationAttempted = $true; $update.Decline() }
+                    if (-not $DryRun) { $script:mutationAttempted = $true; $null = $update.Decline() }
                     break
                 }
 
                 { $DeclineBeta -and ($update.IsBeta -or $update.Title -match 'beta') } {
                     Log ('Declining {0} [beta]' -f $update.Title) -ForegroundColor Red
-                    if (-not $DryRun) { $script:mutationAttempted = $true; $update.Decline() }
+                    if (-not $DryRun) { $script:mutationAttempted = $true; $null = $update.Decline() }
                     break
                 }
 
                 { $RestrictToLanguages.Count -gt 0 -and (TestUpdateTitleLanguageMatch -Title $update.Title -AllLocales $allLocales -RestrictToLanguages $RestrictToLanguages) } {
                     Log ('Declining {0} [language]' -f $update.Title) -ForegroundColor Red
-                    if (-not $DryRun) { $script:mutationAttempted = $true; $update.Decline() }
+                    if (-not $DryRun) { $script:mutationAttempted = $true; $null = $update.Decline() }
                     break
                 }
 
@@ -459,11 +485,11 @@ function Invoke-WSUSApprover {
                     if ($update.IsWsusInfrastructureUpdate -or $approve_classifications.Contains($update.UpdateClassificationTitle)) {
                         if ($update.RequiresLicenseAgreementAcceptance) {
                             Log ('Accepting license agreement for {0}' -f $update.Title) -ForegroundColor DarkCyan
-                            if (-not $DryRun) { $script:mutationAttempted = $true; $update.AcceptLicenseAgreement() }
+                            if (-not $DryRun) { $script:mutationAttempted = $true; $null = $update.AcceptLicenseAgreement() }
                         }
 
                         Log ('Approving {0}' -f $update.Title) -ForegroundColor Green
-                        if (-not $DryRun) { $script:mutationAttempted = $true; $update.Approve('Install', $group) }
+                        if (-not $DryRun) { $script:mutationAttempted = $true; $null = $update.Approve('Install', $group) }
                     }
                 }
             }
@@ -476,11 +502,11 @@ function Invoke-WSUSApprover {
         $updates | ForEach-Object {
             if ($_.IsSuperseded) {
                 Log ('Declining {0} [superseded]' -f $_.Title) -ForegroundColor Red
-                if (-not $DryRun) { $script:mutationAttempted = $true; $_.Decline() }
+                if (-not $DryRun) { $script:mutationAttempted = $true; $null = $_.Decline() }
             }
             elseif ($_.IsSuperseded -or $_.PublicationState -eq 'Expired') {
                 Log ('Declining {0} [expired]' -f $_.Title) -ForegroundColor Red
-                if (-not $DryRun) { $script:mutationAttempted = $true; $_.Decline() }
+                if (-not $DryRun) { $script:mutationAttempted = $true; $null = $_.Decline() }
             }
         }
 
