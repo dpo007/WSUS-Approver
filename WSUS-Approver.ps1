@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-    Automates the approval and declination of updates in a WSUS (Windows Server Update Services) server.
+    Validates WSUS policy configuration and synchronizes a WSUS server.
 
 .DESCRIPTION
-    This script connects to a WSUS server and processes updates based on specified parameters.
-    It can approve or decline updates, handle license agreements, and log actions to a file.
-    It manages update policy only; declining updates does not guarantee immediate cleanup.
-    Use WSUS maintenance tools separately to manage update metadata and content.
+    This intermediate version is not production ready. It can synchronize WSUS,
+    but policy declination, approval, and restoration are not implemented. It
+    returns exit code 50 rather than reporting incomplete policy work as success.
+    It never deletes update metadata or content.
     Requires Windows PowerShell 5.1 Desktop in a 64-bit process and the UpdateServices module.
     Diagnostics are written to the logs directory and to the error stream on failure.
 
@@ -19,79 +19,64 @@
 .PARAMETER UseSSL
     Use SSL to connect to the WSUS server.
 
+.PARAMETER AllowedCategories
+    Required architecture permissions: X64, X86, ARM64 or IA64. Preview and Beta
+    are optional independent release-type permissions, not architectures.
+
+.PARAMETER AllowedLanguages
+    Intended language permissions, defaulting to en-us and en-gb. An explicitly
+    empty array means all languages. Language filtering is not implemented yet.
+
 .PARAMETER NoSync
-    Do not synchronize updates before processing.
+    Do not start a new synchronization. An existing synchronization is still awaited.
 
-.PARAMETER Reset
-    Include previously declined updates in processing; this does not delete update metadata.
-
-.PARAMETER DryRun
-    Skip update changes. Synchronization may still start unless NoSync is also specified.
-
-.PARAMETER DeclineOnly
-    Only decline updates, do not approve any. Declining does not delete update metadata or content.
+.PARAMETER AutoApprove
+    Request automatic approval. This is not implemented and is rejected.
 
 .PARAMETER IncludeUpgrades
-    Include upgrade classifications in the approval process.
+    Request upgrade approval; requires AutoApprove. Approval is not implemented.
 
-.PARAMETER DeclineIA64
-    Decline IA64 updates (default: $true).
-
-.PARAMETER DeclineARM64
-    Decline ARM64 updates (default: $true).
-
-.PARAMETER DeclineX86
-    Decline x86 updates (default: $true).
-
-.PARAMETER DeclineX64
-    Decline x64 updates (default: $false).
-
-.PARAMETER DeclinePreview
-    Decline preview updates (default: $true).
-
-.PARAMETER DeclineBeta
-    Decline beta updates (default: $true).
-
-.PARAMETER RestrictToLanguages
-    Only keep updates for specified languages/locales (default: @('en-us', 'en-gb')).
+.PARAMETER ReevaluateDeclined
+    Request reevaluation of declined updates. This is not implemented and is rejected.
 
 .NOTES
     The script logs its actions to a uniquely named log file in the 'logs' directory under its root.
     Its per-execution logs older than 30 days are removed on a best-effort basis at startup.
-    Superseded and expired updates are declined after new updates are approved.
-    This script does not delete update metadata or content, perform database maintenance, or run cleanup tools.
-    Declining an update does not guarantee that WSUS will immediately clean it up.
+    Synchronization is enabled by default and is a WSUS write, not a simulation.
+    The wait is limited to two hours, polling every ten seconds to limit API load.
+    DryRun has been removed; native WhatIf and Confirm are not implemented yet.
+    Legacy switches are rejected. Replace Decline* booleans with the allowed
+    category list, RestrictToLanguages with AllowedLanguages, and Reset with
+    ReevaluateDeclined when restoration becomes available.
+    Categories are trimmed and deduplicated case-insensitively; empty entries
+    and unsupported names return code 20. IncludeUpgrades requires AutoApprove.
+    Use WSUS maintenance tools separately; no update deletion or cleanup is performed.
     Unsupported runtimes are rejected; the script never relaunches itself.
     Exit codes: 0 success; 1 unexpected; 10 OS; 11 edition; 12 version; 13 architecture;
     14 missing WSUS module; 15 module load; 20 parameter configuration; 30 connection;
-    31 permissions; 40 synchronization; 50 processing; 51 partial processing.
-    Code 41 (synchronization timeout) is reserved for a future issue.
+    31 permissions; 40 synchronization failure; 41 synchronization timeout;
+    50 processing unavailable/failure; 51 partial processing failure.
     PowerShell parameter-binding errors occur before the script body and are not logged or
     assigned the script's standardized exit codes.
     Repository: https://github.com/dpo007/WSUS-Approver
 
 
 .EXAMPLE
-    .\WSUS-Approver.ps1 -WsusServer 'wsus-server' -Port 8531 -UseSSL -DryRun
+    .\WSUS-Approver.ps1 -AllowedCategories X64 -NoSync
 
-    Connects to the specified WSUS server using SSL on port 8531 and performs a dry run of the update approval process.
+    Validates configuration and does not start synchronization. Update processing
+    is gated and returns exit code 50.
 #>
 param (
     [string]$WsusServer = 'localhost',
     [int]$Port = 8530,
     [switch]$UseSSL,
+    [string[]]$AllowedCategories,
+    [string[]]$AllowedLanguages = @('en-us', 'en-gb'),
     [switch]$NoSync,
-    [switch]$Reset,
-    [switch]$DryRun,
-    [switch]$DeclineOnly,
+    [switch]$AutoApprove,
     [switch]$IncludeUpgrades,
-    [bool]$DeclineIA64 = $true,
-    [bool]$DeclineARM64 = $true,
-    [bool]$DeclineX86 = $true,
-    [bool]$DeclineX64 = $false,
-    [bool]$DeclinePreview = $true,
-    [bool]$DeclineBeta = $true,
-    [string[]]$RestrictToLanguages = @('en-us', 'en-gb') # Only these languages/locales will be kept
+    [switch]$ReevaluateDeclined
 )
 
 # All runtime and WSUS work is gated behind the preflight below. Keep this bootstrap
@@ -107,6 +92,7 @@ $script:logFile = Join-Path $script:logFolder (
 $script:diagnosticsLogAvailable = $false
 $script:currentStage = 'startup'
 $script:mutationAttempted = $false
+$script:unrecognizedArguments = @($args)
 
 #region Function Definitions
 function Log {
@@ -228,10 +214,11 @@ function Get-ExitCodeRemediation {
         13 { return 'Start a 64-bit Windows PowerShell process.' }
         14 { return 'Install the WSUS Administration Console and its UpdateServices PowerShell module.' }
         15 { return 'Repair or reinstall the WSUS Administration Console, then retry the script.' }
-        20 { return 'Check that WsusServer is not empty and Port is between 1 and 65535.' }
+        20 { return 'Check server, port, categories, languages, and incompatible options; see the script help.' }
         30 { return 'Verify the WSUS server name, port, SSL setting, firewall, and server availability.' }
         31 { return 'Retry with an account authorized to read and administer this WSUS server; no write was used as a permission test.' }
         40 { return 'Check WSUS synchronization status and upstream connectivity, then retry.' }
+        41 { return 'Check the ongoing WSUS synchronization before retrying; the script did not stop it.' }
         50 { return 'Review the diagnostic log and WSUS state before retrying update processing.' }
         51 { return 'Some update changes may have completed. Review the diagnostic log and WSUS state before retrying.' }
         default { return 'Review the diagnostic log and correct the reported problem before retrying.' }
@@ -300,19 +287,152 @@ function Write-FailureDiagnostic {
     Log ('Remediation: {0}' -f (Get-ExitCodeRemediation -ExitCode $ExitCode)) -ForegroundColor Yellow
 }
 
-function TestUpdateTitleLanguageMatch {
+function Get-EffectivePolicy {
     param (
-        [string]$Title,
-        [string[]]$AllLocales,
-        [string[]]$RestrictToLanguages
+        [string[]]$Categories,
+        [string[]]$Languages,
+        [switch]$Approve,
+        [switch]$Upgrades
     )
 
-    # The joined values form an OR regex. Decline only when a title mentions
-    # a known locale but none of the allowed locales.
-    $matchesLocale = $Title -imatch ($AllLocales -join "|")
-    $matchesRestricted = $Title -imatch ($RestrictToLanguages -join "|")
+    $validCategories = @('X64', 'X86', 'ARM64', 'IA64', 'Preview', 'Beta')
+    $architectures = @('X64', 'X86', 'ARM64', 'IA64')
+    $normalizedCategories = @()
 
-    return $matchesLocale -and -not $matchesRestricted
+    foreach ($category in $Categories) {
+        if ([string]::IsNullOrWhiteSpace($category)) {
+            throw (New-ExitCodeException -ExitCode 20 -Message 'AllowedCategories cannot contain empty or whitespace-only values.')
+        }
+
+        $name = $category.Trim()
+        $canonical = $validCategories | Where-Object { $_ -ieq $name } | Select-Object -First 1
+        if (-not $canonical) {
+            throw (New-ExitCodeException -ExitCode 20 -Message ('Unsupported AllowedCategories value: "{0}".' -f $name))
+        }
+        if ($normalizedCategories -notcontains $canonical) {
+            $normalizedCategories += $canonical
+        }
+    }
+
+    $allowedArchitectures = @($normalizedCategories | Where-Object { $architectures -contains $_ })
+    if ($allowedArchitectures.Count -eq 0) {
+        throw (New-ExitCodeException -ExitCode 20 -Message 'AllowedCategories must include at least one architecture: X64, X86, ARM64 or IA64.')
+    }
+
+    if ($Upgrades -and -not $Approve) {
+        throw (New-ExitCodeException -ExitCode 20 -Message 'IncludeUpgrades requires AutoApprove.')
+    }
+
+    $normalizedLanguages = @()
+    foreach ($language in $Languages) {
+        if ([string]::IsNullOrWhiteSpace($language)) {
+            throw (New-ExitCodeException -ExitCode 20 -Message 'AllowedLanguages cannot contain empty or whitespace-only values. Use an empty array to allow all languages.')
+        }
+
+        $name = $language.Trim().ToLowerInvariant()
+        if ($normalizedLanguages -notcontains $name) {
+            $normalizedLanguages += $name
+        }
+    }
+
+    return @{
+        Categories = $normalizedCategories
+        Languages = $normalizedLanguages
+    }
+}
+
+function Invoke-WsusSynchronization {
+    param (
+        [Parameter(Mandatory = $true)]
+        $Subscription,
+        [switch]$SkipStart,
+        [timespan]$Timeout = ([timespan]::FromHours(2)),
+        [int]$PollingSeconds = 10
+    )
+
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $status = [string]$Subscription.GetSynchronizationStatus()
+
+    if ($status -eq 'NotProcessing' -and $SkipStart) {
+        Log 'NoSync: no synchronization is running; no new synchronization will be started.'
+        return
+    }
+
+    if ($status -notin @('NotProcessing', 'Running', 'Stopping')) {
+        throw (New-ExitCodeException -ExitCode 40 -Message ('Unrecognized synchronization status: {0}.' -f $status))
+    }
+
+    # Capture the previous history identity before starting or waiting, so an
+    # old successful result cannot be mistaken for this synchronization.
+    $previous = $Subscription.GetLastSynchronizationInfo()
+    $previousId = if ($null -ne $previous) { [string]$previous.Id } else { '' }
+    $previousResult = if ($null -ne $previous) { [string]$previous.Result } else { '' }
+    $startedHere = $false
+
+    if ($status -eq 'NotProcessing') {
+        # Another administrator or scheduled job may have started a sync while
+        # history was being read. The WSUS start call remains the final arbiter.
+        $status = [string]$Subscription.GetSynchronizationStatus()
+        if ($status -eq 'NotProcessing') {
+            Log 'Starting synchronization...'
+            $null = $Subscription.StartSynchronization()
+            $startedHere = $true
+        }
+    }
+
+    if (-not $startedHere) {
+        if ($status -notin @('Running', 'Stopping')) {
+            throw (New-ExitCodeException -ExitCode 40 -Message ('Unrecognized synchronization status: {0}.' -f $status))
+        }
+        Log ('Synchronization is already {0}; waiting without starting another.' -f $status)
+    }
+
+    while ($true) {
+        if ($timer.Elapsed -ge $Timeout) {
+            throw (New-ExitCodeException -ExitCode 41 -Message 'Synchronization did not complete within two hours. It was not stopped.')
+        }
+
+        $status = [string]$Subscription.GetSynchronizationStatus()
+        if ($status -eq 'NotProcessing') {
+            $result = $Subscription.GetLastSynchronizationInfo()
+            $id = [guid]::Empty
+            $hasId = $null -ne $result -and [guid]::TryParse([string]$result.Id, [ref]$id) -and $id -ne [guid]::Empty
+            $isNewResult = $hasId -and (
+                [string]$result.Id -ne $previousId -or
+                (-not $startedHere -and $previousResult -notin @('Succeeded', 'Failed', 'Canceled') -and [string]$result.Result -ne $previousResult)
+            )
+
+            if ($isNewResult) {
+                if ([string]$result.Result -eq 'Succeeded') {
+                    Log ('Synchronization succeeded (history ID {0}).' -f $result.Id)
+                    return
+                }
+
+                throw (New-ExitCodeException -ExitCode 40 -Message (
+                    'Synchronization ended with result {0}; WSUS error: {1}; details: {2}' -f
+                    $result.Result, $result.Error, $result.ErrorText
+                ))
+            }
+
+            if (-not $startedHere -and $hasId -and [string]$result.Result -in @('Failed', 'Canceled')) {
+                # The record may describe the active sync or an older one. In
+                # either case, it is not evidence that the observed sync succeeded.
+                throw (New-ExitCodeException -ExitCode 40 -Message (
+                    'Could not verify the observed synchronization; the latest history result is {0}; WSUS error: {1}; details: {2}' -f
+                    $result.Result, $result.Error, $result.ErrorText
+                ))
+            }
+        }
+        elseif ($status -notin @('Running', 'Stopping')) {
+            throw (New-ExitCodeException -ExitCode 40 -Message ('Unrecognized synchronization status: {0}.' -f $status))
+        }
+
+        $remaining = $Timeout - $timer.Elapsed
+        if ($remaining -gt [timespan]::Zero) {
+            $sleepMilliseconds = [int][Math]::Min($PollingSeconds * 1000, [Math]::Ceiling($remaining.TotalMilliseconds))
+            Start-Sleep -Milliseconds $sleepMilliseconds
+        }
+    }
 }
 #endregion Function Definitions
 
@@ -338,13 +458,40 @@ function Invoke-WSUSApprover {
             Remove-ExpiredDiagnosticLogs
         }
 
+        # Basic scripts otherwise collect unknown switches in $args, which
+        # could silently turn an old DryRun or WhatIf invocation into a write.
+        if ($script:unrecognizedArguments.Count -gt 0) {
+            throw (New-ExitCodeException -ExitCode 20 -Message 'Unrecognized arguments or legacy parameters were supplied. DryRun, WhatIf, and Confirm are not supported; see the migration guidance.')
+        }
+
+        if ([string]::IsNullOrWhiteSpace($WsusServer) -or $Port -lt 1 -or $Port -gt 65535) {
+            throw (New-ExitCodeException -ExitCode 20 -Message 'WSUS server and port configuration is invalid.')
+        }
+
+        $policy = Get-EffectivePolicy -Categories $AllowedCategories -Languages $AllowedLanguages `
+            -Approve:$AutoApprove -Upgrades:$IncludeUpgrades
+        $languageSummary = if ($policy.Languages.Count -eq 0) { 'all languages' } else { $policy.Languages -join ', ' }
+        Log ('Effective configuration: server={0}; port={1}; SSL={2}; categories={3}; languages={4}' -f
+            $WsusServer, $Port, $UseSSL.IsPresent, ($policy.Categories -join ', '), $languageSummary)
+        Log ('Policy: synchronization={0}; policy declination=enabled but unavailable; auto-approval={1}; upgrades={2}; reevaluation={3}' -f
+            (-not $NoSync), $AutoApprove.IsPresent, $IncludeUpgrades.IsPresent, $ReevaluateDeclined.IsPresent)
+
         $runtimeResult = Test-RuntimePrerequisites -Runtime $runtime
         if ($runtimeResult.ExitCode -ne 0) {
             throw (New-ExitCodeException -ExitCode $runtimeResult.ExitCode -Message $runtimeResult.Message)
         }
 
-        if ([string]::IsNullOrWhiteSpace($WsusServer) -or $Port -lt 1 -or $Port -gt 65535) {
-            throw (New-ExitCodeException -ExitCode 20 -Message 'WSUS server and port configuration is invalid.')
+        if ($AutoApprove -or $ReevaluateDeclined) {
+            $unavailable = @()
+            if ($AutoApprove) {
+                $unavailable += 'AutoApprove'
+            }
+            if ($ReevaluateDeclined) {
+                $unavailable += 'ReevaluateDeclined'
+            }
+            throw (New-ExitCodeException -ExitCode 50 -Message (
+                '{0} not implemented; no synchronization or update processing was attempted.' -f ($unavailable -join ' and ')
+            ))
         }
 
         $script:currentStage = 'module'
@@ -375,8 +522,6 @@ function Invoke-WSUSApprover {
         # making a write solely to test the account's access.
         $script:currentStage = 'permissions'
         try {
-            $approve_group = 'All Computers'
-            $group = $wsus.GetComputerTargetGroups() | Where-Object { $_.Name -eq $approve_group }
             $subscription = $wsus.GetSubscription()
         }
         catch {
@@ -387,208 +532,11 @@ function Invoke-WSUSApprover {
             throw
         }
 
-        $approve_classifications = @(
-            'Critical Updates',
-            'Definition Updates',
-            'Drivers',
-            'Feature Packs',
-            'Security Updates',
-            'Service Packs',
-            'Tools',
-            'Update Rollups',
-            'Updates'
-        )
-        if ($IncludeUpgrades) {
-            $approve_classifications += 'Upgrades'
-        }
-
-        [string[]]$allLocales = [System.Globalization.CultureInfo]::GetCultures(
-            [System.Globalization.CultureTypes]::AllCultures
-        ) | Where-Object { $_.Name -match '-' } | Select-Object -ExpandProperty Name
-
-        #region Output script parameter choices
-        if ($DryRun) {
-            Log ('{0} DryRun flag set, no update changes will be made.' -f [char]0x2713) -ForegroundColor Yellow
-        }
-
-        if ($NoSync) {
-            Log ('{0} NoSync flag set, no synchronization will be performed.' -f [char]0x2713) -ForegroundColor Yellow
-        }
-
-        if ($IncludeUpgrades) {
-            Log ('{0} IncludeUpgrades flag set, "Upgrades" classification will be included in the processing.' -f [char]0x2713) -ForegroundColor Yellow
-        }
-
-        if ($DeclineOnly) {
-            Log ('{0} DeclineOnly flag set, only declining updates, no approvals will be made.' -f [char]0x2713) -ForegroundColor Yellow
-        }
-
-        if ($Reset) {
-            Log ('{0} Reset flag set, the update list will be reset before processing.' -f [char]0x2713) -ForegroundColor Yellow
-        }
-        #endregion Output script parameter choices
-
         $script:currentStage = 'synchronization'
-        if (-not $NoSync -and $subscription.GetSynchronizationStatus() -eq 'NotProcessing') {
-            Log 'Starting synchronization...'
-
-            # Discard WSUS method results: the only success-stream output from
-            # Invoke-WSUSApprover must be its integer exit code.
-            $null = $subscription.StartSynchronization()
-        }
-
-        # NoSync prevents starting a new synchronization, but an existing one
-        # must still finish before updates are processed.
-        while ($subscription.GetSynchronizationStatus() -ne 'NotProcessing') {
-            Log ('{0} Waiting for synchronization to finish...' -f [char]0x2514) -ForegroundColor DarkGray
-            Start-Sleep -Seconds 10
-        }
+        Invoke-WsusSynchronization -Subscription $subscription -SkipStart:$NoSync
 
         $script:currentStage = 'processing'
-        if ($Reset) {
-            Log 'Resetting update list...'
-            $updates = $wsus.GetUpdates()
-        }
-        else {
-            Log 'Refreshing update list...'
-            $updates = $wsus.GetUpdates() | Where-Object { -not $_.IsDeclined }
-        }
-
-        Log 'Processing updates...'
-        foreach ($update in $updates) {
-            # Evaluate the decline rules in order; a matching rule takes
-            # precedence over approval for this update.
-            switch ($true) {
-                { $DeclineIA64 -and ($update.Title -match 'ia64|itanium' -or $update.LegacyName -match 'ia64|itanium') } {
-                    Log ('Declining {0} [ia64]' -f $update.Title) -ForegroundColor Red
-
-                    if (-not $DryRun) {
-                        $script:mutationAttempted = $true
-                        $null = $update.Decline()
-                    }
-
-                    break
-                }
-
-                { $DeclineARM64 -and $update.Title -match 'arm64' } {
-                    Log ('Declining {0} [arm64]' -f $update.Title) -ForegroundColor Red
-
-                    if (-not $DryRun) {
-                        $script:mutationAttempted = $true
-                        $null = $update.Decline()
-                    }
-
-                    break
-                }
-
-                { $DeclineX86 -and $update.Title -match 'x86' } {
-                    Log ('Declining {0} [x86]' -f $update.Title) -ForegroundColor Red
-
-                    if (-not $DryRun) {
-                        $script:mutationAttempted = $true
-                        $null = $update.Decline()
-                    }
-
-                    break
-                }
-
-                { $DeclineX64 -and $update.Title -match 'x64' } {
-                    Log ('Declining {0} [x64]' -f $update.Title) -ForegroundColor Red
-
-                    if (-not $DryRun) {
-                        $script:mutationAttempted = $true
-                        $null = $update.Decline()
-                    }
-
-                    break
-                }
-
-                { $DeclinePreview -and $update.Title -match 'preview' } {
-                    Log ('Declining {0} [preview]' -f $update.Title) -ForegroundColor Red
-
-                    if (-not $DryRun) {
-                        $script:mutationAttempted = $true
-                        $null = $update.Decline()
-                    }
-
-                    break
-                }
-
-                { $DeclineBeta -and ($update.IsBeta -or $update.Title -match 'beta') } {
-                    Log ('Declining {0} [beta]' -f $update.Title) -ForegroundColor Red
-
-                    if (-not $DryRun) {
-                        $script:mutationAttempted = $true
-                        $null = $update.Decline()
-                    }
-
-                    break
-                }
-
-                { $RestrictToLanguages.Count -gt 0 -and (TestUpdateTitleLanguageMatch -Title $update.Title -AllLocales $allLocales -RestrictToLanguages $RestrictToLanguages) } {
-                    Log ('Declining {0} [language]' -f $update.Title) -ForegroundColor Red
-
-                    if (-not $DryRun) {
-                        $script:mutationAttempted = $true
-                        $null = $update.Decline()
-                    }
-
-                    break
-                }
-
-                { $update.IsSuperseded -or $update.PublicationState -eq 'Expired' } {
-                    # Handle these after the approval pass, not before it.
-                    continue
-                }
-
-                { -not $update.IsApproved -and -not $DeclineOnly } {
-                    if ($update.IsWsusInfrastructureUpdate -or $approve_classifications.Contains($update.UpdateClassificationTitle)) {
-                        if ($update.RequiresLicenseAgreementAcceptance) {
-                            Log ('Accepting license agreement for {0}' -f $update.Title) -ForegroundColor DarkCyan
-
-                            if (-not $DryRun) {
-                                $script:mutationAttempted = $true
-                                $null = $update.AcceptLicenseAgreement()
-                            }
-                        }
-
-                        Log ('Approving {0}' -f $update.Title) -ForegroundColor Green
-
-                        if (-not $DryRun) {
-                            $script:mutationAttempted = $true
-                            $null = $update.Approve('Install', $group)
-                        }
-                    }
-                }
-            }
-        }
-
-        # Refresh after approvals so that superseded updates are declined only
-        # after their replacements have had an opportunity to be approved.
-        Log 'Refreshing update list...'
-        $updates = $wsus.GetUpdates() | Where-Object { -not $_.IsDeclined }
-
-        Log 'Declining superseded and expired updates...'
-        $updates | ForEach-Object {
-            if ($_.IsSuperseded) {
-                Log ('Declining {0} [superseded]' -f $_.Title) -ForegroundColor Red
-
-                if (-not $DryRun) {
-                    $script:mutationAttempted = $true
-                    $null = $_.Decline()
-                }
-            }
-            elseif ($_.IsSuperseded -or $_.PublicationState -eq 'Expired') {
-                Log ('Declining {0} [expired]' -f $_.Title) -ForegroundColor Red
-
-                if (-not $DryRun) {
-                    $script:mutationAttempted = $true
-                    $null = $_.Decline()
-                }
-            }
-        }
-
-        Log 'Processing complete.' -ForegroundColor DarkGreen
+        throw (New-ExitCodeException -ExitCode 50 -Message 'Policy-based update processing is not implemented; no updates were declined, approved, restored, or deleted.')
     }
     catch {
         $errorRecord = $_
