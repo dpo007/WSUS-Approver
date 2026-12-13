@@ -12,7 +12,7 @@ Installation approval is explicitly opt-in and requires a named target group. Na
 `ShouldProcess` authorizes each WSUS write.
 
 The 2.0 runtime completed read-only real-catalogue acceptance under
-[issue #11](https://github.com/dpo007/WSUS-Approver/issues/11). At the accepted
+[issue #11](https://github.com/dpo007/WSUS-UpdateManager/issues/11). At the accepted
 pre-rebranding baseline, the three final WhatIf runs each evaluated 13,191
 updates. Default mode proposed no mutations; explicit retirement and combined
 retirement/AutoApprove proposed the same 1,100 unique declines, with three
@@ -143,9 +143,9 @@ are logged when the script body is reached.
 - Previously declined updates are not restored automatically. The legacy
   permanent-deletion behavior is removed; use native WSUS maintenance.
 
-The repository is currently `dpo007/WSUS-Approver`. A rename to
-`dpo007/WSUS-UpdateManager` requires separate authorization. After any
-rename is confirmed, update existing clones rather than cloning anew:
+The repository has been renamed from `dpo007/WSUS-Approver` to
+`dpo007/WSUS-UpdateManager`, preserving its history, issues and pull requests.
+Update existing clones rather than cloning anew:
 
 ```powershell
 git remote set-url origin https://github.com/dpo007/WSUS-UpdateManager.git

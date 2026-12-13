@@ -116,7 +116,7 @@
     A summary reports evaluated and preserved updates and mutation outcomes.
     PowerShell parameter-binding errors occur before the script body and are not logged or
     assigned the script's standardized exit codes.
-    Repository: https://github.com/dpo007/WSUS-Approver
+    Repository: https://github.com/dpo007/WSUS-UpdateManager
     Formerly WSUS-Approver; review migration instructions before deployment.
 
 
