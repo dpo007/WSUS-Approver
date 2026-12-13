@@ -8,11 +8,11 @@ configuration, can synchronize WSUS, and uses native PowerShell
 `ShouldProcess` authorization for that synchronization. It reads the current subscription but
 does not enumerate or change updates, and update-policy simulation is not
 implemented. The shared internal policy evaluator applies lifecycle protection
-before subscription and category filtering, and is tested with isolated
+before subscription, category and language filtering, and is tested with isolated
 fixtures. The command does not run it against the catalogue.
 Policy-based declination is intended to be the default in the final workflow;
-it is currently blocked because language filtering and final action selection
-are incomplete. A run that reaches this gate returns
+it is currently blocked because final action selection is incomplete. A run
+that reaches this gate returns
 **exit code 50**, not success. Automatic approval and upgrade approval are
 also unavailable; requesting them fails before synchronization.
 
@@ -35,7 +35,7 @@ mandatory-parameter prompt.
 | `-Port` | `8530` | WSUS port, from 1 through 65535. |
 | `-UseSSL` | false | Connect using SSL. |
 | `-AllowedCategories` | none | Required architecture permissions, with optional release-type permissions. |
-| `-AllowedLanguages` | `en-us`, `en-gb` | Intended language permissions; filtering is not yet implemented. An explicitly empty array means all languages. |
+| `-AllowedLanguages` | `en-us`, `en-gb` | Allowed WSUS language codes. An explicitly empty array means unrestricted languages and skips language metadata reads. |
 | `-NoSync` | false | Do not start a new synchronization; wait for an existing one. |
 | `-WhatIf` | false | Use native PowerShell `ShouldProcess` to report and skip WSUS writes. Existing synchronizations are still awaited. |
 | `-Confirm` | false | Request native PowerShell confirmation before WSUS writes. |
@@ -52,9 +52,9 @@ command against the catalogue.
 Categories are case-insensitive, trimmed and deduplicated. Empty or
 whitespace-only entries and unsupported names are rejected, as are lists
 containing only `Preview` and/or `Beta`. Languages are trimmed, normalized to
-lowercase and deduplicated; empty or whitespace-only *entries* are rejected.
-An explicitly empty **array**, `-AllowedLanguages @()`, means all languages.
-Locale validation and language filtering are deferred to issue #8.
+lowercase and deduplicated. Empty entries and unrecognized locale codes are
+rejected. An explicitly empty **array**, `-AllowedLanguages @()`, means
+unrestricted languages.
 
 Configuration errors that reach the script body return code 20 before WSUS
 connection, synchronization or update writes. For example, an invocation with
@@ -88,6 +88,9 @@ are logged when the script body is reached.
 
 # Explicitly selects unrestricted languages; policy processing is still unavailable.
 .\WSUS-Approver.ps1 -AllowedCategories X64, Beta -AllowedLanguages @() -NoSync
+
+# Allows generic English and all regional English variants in the evaluator.
+.\WSUS-Approver.ps1 -AllowedCategories X64 -AllowedLanguages en -NoSync
 ```
 
 ### Breaking changes and migration
@@ -240,6 +243,34 @@ WSUS-UpdateManager does not run expiration handling, cleanup or other WSUS
 maintenance. Previously declined update restoration is not implemented and is
 deferred beyond 2.0 (#9).
 
+## Language filtering
+
+The internal language evaluator reads the documented WSUS
+[`IUpdate.GetSupportedUpdateLanguages()`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms747152(v=vs.85))
+method. WSUS returns a `System.Collections.Specialized.StringCollection` of
+RFC 1766 language codes, stored in lowercase; the native
+[`UpdateLanguage.All`](https://learn.microsoft.com/en-us/previous-versions/ms824308(v=msdn.10))
+value identifies updates that apply to every language. No title-based language
+guessing is used.
+
+Language matching is case-insensitive. A generic allowed code such as `en`
+matches generic `en` and regional codes such as `en-us` or `en-gb`. A regional
+allowance such as `en-us` matches that exact region and a generic `en` update
+code, but does not match a different region such as `en-gb`. Invalid or
+unrecognized metadata, and missing or empty supported-language collections,
+produce `Review`. An update with valid language metadata that contains no
+allowed language is `Excluded`; any update supporting an allowed language or
+the native `All` value is not excluded by language.
+
+An empty `AllowedLanguages` array bypasses the update-language API entirely.
+This filter is an administrative preference, not proof of client applicability
+or a substitute for WSUS synchronization settings. Configure WSUS to include
+the languages needed by clients on the upstream server; downstream servers can
+select a subset of upstream languages. See Microsoft's guidance on
+[planning WSUS deployments and languages](https://learn.microsoft.com/en-us/windows-server/administration/windows-server-update-services/plan/plan-your-wsus-deployment).
+This script does not change WSUS language synchronization settings or restore
+language files that were not synchronized.
+
 ## Category filtering and shared findings
 
 Preview and Beta are independent permissions. Recognized labels such as
@@ -262,7 +293,7 @@ They are not thereby proven neutral, production, applicable or safe.
 Conflicting title and legacy OS labels, mixed or unsupported host labels,
 recognized host labels in otherwise unrecognized Windows titles, legacy-only
 excluded hosts, and a missing current title require review. Before returning a
-combined subscription or category exclusion, the evaluator reads
+subscription, category or language exclusion, the evaluator checks
 [`GetRelatedUpdates(UpdatesBundledByThisUpdate)`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms747148(v=vs.85)).
 It preserves bundles and unavailable child collections for review instead of
 assuming every child has the parent's restriction. This is a conservative
@@ -271,21 +302,20 @@ title formats may not be detected; the supported
 [`IUpdate`](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ms752700(v=vs.85))
 interface does not expose universal release-type or supported-host fields.
 
-Subscription, category and combined evaluators use the same small finding:
+Subscription, category, language and combined evaluations use the same finding:
 
 | Status | Meaning |
 | --- | --- |
 | `Excluded` | A policy exclusion was detected, with no material uncertainty detected. |
 | `NoExclusion` | No exclusion was detected. For subscription matching, both classification and product were confirmed selected. This is not a claim of client applicability or permission to write. |
-| `Review` | Lifecycle protection, infrastructure protection or material uncertainty requires preservation or review. |
+| `Review` | Lifecycle protection, infrastructure protection or material uncertainty, including unavailable language metadata, requires preservation or review. |
 
 Findings carry readable reasons. `Review` takes precedence over `Excluded`,
 while retaining reasons from completed checks. No finding by itself authorizes
 approval or declination. The shared evaluator applies lifecycle protection
-before the subscription and category checks. Future action selection must
+before subscription, category and language checks. Future action selection must
 preserve administrative approvals, reported client need and material
-uncertainty. Language filtering remains work for #8; final operational action
-selection remains work for #10.
+uncertainty. Final operational action selection remains work for #10.
 The current command does not evaluate catalogue updates, simulate policy, or
 select any update action; it still stops at the exit-code-50 gate.
 
@@ -330,9 +360,10 @@ read-only operations, not writes made solely to test permissions.
 
 Native ShouldProcess authorization is implemented for synchronization; update
 mutations and policy simulation remain unavailable. Internal subscription
-matching and category filtering are simplified under #20, and the shared
-evaluator applies lifecycle protection from #7. Remaining work includes
-language filtering in #8 and safe approval/upgrade eligibility in #10.
+matching and category filtering are simplified under #20, language filtering
+is implemented under #8, and the shared evaluator applies lifecycle
+protection from #7. Remaining work includes safe approval/upgrade eligibility
+in #10.
 Automatic restoration is deferred beyond 2.0 (#9); WSUS handles supersedence
 retirement and maintenance.
 The temporary blanket update-mutation regression guard remains until

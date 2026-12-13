@@ -16,9 +16,11 @@
     selected product (directly or through its family or company). Unresolved
     metadata and WSUS infrastructure updates are preserved for review. The
     internal category evaluator detects explicit release and OS host exclusions
-    and preserves material ambiguity. A finding of no detected exclusion does
-    not establish client applicability or authorize a write. This command does
-    not evaluate catalogue updates or simulate update policy.
+    and preserves material ambiguity. The internal language evaluator uses
+    WSUS-supported update languages and preserves missing or unclear metadata.
+    A finding of no detected exclusion does not establish client applicability
+    or authorize a write. This command does not evaluate catalogue updates or
+    simulate update policy.
     It returns exit code 50 rather
     than reporting incomplete policy work as success.
     It never deletes update metadata or content.
@@ -44,8 +46,13 @@
     of client applicability. Runtime processing is gated.
 
 .PARAMETER AllowedLanguages
-    Intended language permissions, defaulting to en-us and en-gb. An explicitly
-    empty array means all languages. Language filtering is not implemented yet.
+    Allowed WSUS language codes, defaulting to en-us and en-gb. Codes are
+    trimmed, normalized and validated. A generic code such as en matches
+    regional English codes; a regional code such as en-us matches that region
+    and the generic en code, but not en-gb. WSUS updates marked All pass.
+    Filtering uses native supported-language metadata, not title guessing.
+    Missing or unclear update language metadata requires review. An explicitly
+    empty array allows all languages and skips language metadata reads.
 
 .PARAMETER NoSync
     Do not start a new synchronization. An existing synchronization is still awaited.
@@ -82,7 +89,9 @@
     category list and RestrictToLanguages with AllowedLanguages. Previously
     declined updates must be reinstated manually; restoration is deferred.
     Categories are trimmed and deduplicated case-insensitively; empty entries
-    and unsupported names return code 20. IncludeUpgrades requires AutoApprove.
+    and unsupported names return code 20. Languages are trimmed, lowercased
+    and deduplicated; invalid codes return code 20. An empty AllowedLanguages
+    array bypasses language metadata. IncludeUpgrades requires AutoApprove.
     Use WSUS maintenance tools separately; no update deletion or cleanup is performed.
     Unsupported runtimes are rejected; the script never relaunches itself.
     Invalid or obsolete parameter names are rejected by PowerShell's native
@@ -119,6 +128,17 @@
 
     Configures X64 host and Beta permissions, not Preview. Skips a new
     synchronization and still stops at the exit-code-50 policy gate.
+
+.EXAMPLE
+    .\WSUS-Approver.ps1 -AllowedCategories X64 -AllowedLanguages en -NoSync
+
+    Allows generic English and its regional variants in the internal evaluator.
+    Update processing remains gated and returns exit code 50.
+
+.EXAMPLE
+    .\WSUS-Approver.ps1 -AllowedCategories X64 -AllowedLanguages @() -NoSync
+
+    Disables language filtering and skips update-language metadata reads.
 #>
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param (
@@ -347,6 +367,31 @@ function Write-FailureDiagnostic {
     Log ('Remediation: {0}' -f (Get-ExitCodeRemediation -ExitCode $ExitCode)) -ForegroundColor Yellow
 }
 
+function Test-WsusLanguageCode {
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Language
+    )
+
+    if ($Language -cnotmatch '^[a-z]{2,3}(?:-[a-z]{2})?$') {
+        return $false
+    }
+
+    # Use platform culture names rather than accepting unknown language-region pairs.
+    if ($null -eq $script:wsusLanguageCodes) {
+        $script:wsusLanguageCodes = @{}
+        foreach ($culture in [System.Globalization.CultureInfo]::GetCultures(
+                [System.Globalization.CultureTypes]::AllCultures
+            )) {
+            if (-not [string]::IsNullOrWhiteSpace($culture.Name)) {
+                $script:wsusLanguageCodes[$culture.Name.ToLowerInvariant()] = $true
+            }
+        }
+    }
+
+    return $script:wsusLanguageCodes.ContainsKey($Language)
+}
+
 function Get-EffectivePolicy {
     param (
         [string[]]$Categories,
@@ -390,6 +435,12 @@ function Get-EffectivePolicy {
         }
 
         $name = $language.Trim().ToLowerInvariant()
+        if (-not (Test-WsusLanguageCode -Language $name)) {
+            throw (New-ExitCodeException -ExitCode 20 -Message (
+                'Unsupported AllowedLanguages value: "{0}". Use a recognized language code such as "en" or "en-us".' -f
+                    $language.Trim()
+            ))
+        }
         if ($normalizedLanguages -notcontains $name) {
             $normalizedLanguages += $name
         }
@@ -635,6 +686,76 @@ function Get-CategoryPolicyFinding {
     return New-PolicyFinding -Status NoExclusion -Reasons 'No category exclusion was detected.'
 }
 
+function Get-LanguagePolicyFinding {
+    param ($Update, [hashtable]$Policy)
+
+    if ($Policy.Languages.Count -eq 0) {
+        return New-PolicyFinding -Status NoExclusion -Reasons 'Language filtering is unrestricted.'
+    }
+
+    if ($null -eq $Update.PSObject.Methods['GetSupportedUpdateLanguages']) {
+        return New-PolicyFinding -Status Review -Reasons (
+            'Supported language metadata is unavailable; preserve for review.'
+        )
+    }
+
+    $supportedLanguages = $Update.GetSupportedUpdateLanguages()
+    if ($supportedLanguages -isnot [System.Collections.Specialized.StringCollection] -or
+        $supportedLanguages.Count -eq 0) {
+        return New-PolicyFinding -Status Review -Reasons (
+            'Supported language metadata is missing or empty; preserve for review.'
+        )
+    }
+
+    $allLanguages = [Microsoft.UpdateServices.Administration.UpdateLanguage]::All
+    $uncertain = $false
+    foreach ($supportedLanguage in $supportedLanguages) {
+        if ([string]::IsNullOrWhiteSpace($supportedLanguage)) {
+            $uncertain = $true
+            continue
+        }
+
+        $code = $supportedLanguage.Trim().ToLowerInvariant()
+        if ($code -ieq $allLanguages) {
+            return New-PolicyFinding -Status NoExclusion -Reasons (
+                'WSUS reports that the update applies to all languages.'
+            )
+        }
+        if (-not (Test-WsusLanguageCode -Language $code)) {
+            $uncertain = $true
+            continue
+        }
+
+        $supportedBase = ($code -split '-', 2)[0]
+        foreach ($allowedLanguage in $Policy.Languages) {
+            if ($code -eq $allowedLanguage) {
+                return New-PolicyFinding -Status NoExclusion -Reasons (
+                    'Update supports allowed language {0}.' -f $allowedLanguage
+                )
+            }
+
+            $allowedBase = ($allowedLanguage -split '-', 2)[0]
+            # Generic codes overlap regional variants; distinct regions do not.
+            if ($supportedBase -eq $allowedBase -and
+                ($code -notmatch '-' -or $allowedLanguage -notmatch '-')) {
+                return New-PolicyFinding -Status NoExclusion -Reasons (
+                    'Update supports allowed language {0}.' -f $allowedLanguage
+                )
+            }
+        }
+    }
+
+    if ($uncertain) {
+        return New-PolicyFinding -Status Review -Reasons (
+            'Supported language metadata contains an unrecognized or ambiguous code; preserve for review.'
+        )
+    }
+
+    return New-PolicyFinding -Status Excluded -Reasons (
+        'Update supports only languages outside the allowed-language policy.'
+    )
+}
+
 function Get-LifecyclePolicyFinding {
     param ($Update)
 
@@ -706,6 +827,8 @@ function Get-UpdatePolicyFinding {
     param ($Update, [hashtable]$Selection, [hashtable]$Policy)
 
     $subscription = $null
+    $category = $null
+    $language = $null
     try {
         $lifecycle = Get-LifecyclePolicyFinding -Update $Update
         if ($null -ne $lifecycle) {
@@ -714,15 +837,18 @@ function Get-UpdatePolicyFinding {
 
         $subscription = Get-SubscriptionPolicyFinding -Update $Update -Selection $Selection
         $category = Get-CategoryPolicyFinding -Update $Update -Policy $Policy
+        $language = Get-LanguagePolicyFinding -Update $Update -Policy $Policy
 
-        if ($subscription.Status -eq 'Excluded' -and $category.Status -eq 'NoExclusion') {
-            # A bundled child can belong to a selected product even when the
-            # parent does not; the parent's mismatch is not enough to exclude it.
+        if ($category.Status -eq 'NoExclusion' -and
+            'Review' -notin @($subscription.Status, $language.Status) -and
+            'Excluded' -in @($subscription.Status, $language.Status)) {
+            # A bundled child can match subscription or language policy even
+            # when the parent does not; the parent's mismatch is not enough.
             $children = $Update.GetRelatedUpdates('UpdatesBundledByThisUpdate')
             if ($children -isnot [System.Collections.IList] -or $children.Count -gt 0) {
                 return New-PolicyFinding -Status Review -Reasons (
-                    $subscription.Reasons + $category.Reasons +
-                    'Bundled or unavailable child updates make the subscription exclusion uncertain.'
+                    $subscription.Reasons + $category.Reasons + $language.Reasons +
+                    'Bundled or unavailable child updates make the subscription or language exclusion uncertain.'
                 )
             }
         }
@@ -737,6 +863,12 @@ function Get-UpdatePolicyFinding {
         if ($null -ne $subscription) {
             $reasons += $subscription.Reasons
         }
+        if ($null -ne $category) {
+            $reasons += $category.Reasons
+        }
+        if ($null -ne $language) {
+            $reasons += $language.Reasons
+        }
         $reasons += (
             'A WSUS object was not found while reading update metadata: {0}' -f $cause.Message
         )
@@ -744,14 +876,16 @@ function Get-UpdatePolicyFinding {
     }
 
     $status = 'NoExclusion'
-    if ('Review' -in @($subscription.Status, $category.Status)) {
+    if ('Review' -in @($subscription.Status, $category.Status, $language.Status)) {
         $status = 'Review'
     }
-    elseif ('Excluded' -in @($subscription.Status, $category.Status)) {
+    elseif ('Excluded' -in @($subscription.Status, $category.Status, $language.Status)) {
         $status = 'Excluded'
     }
 
-    return New-PolicyFinding -Status $status -Reasons ($subscription.Reasons + $category.Reasons)
+    return New-PolicyFinding -Status $status -Reasons (
+        $subscription.Reasons + $category.Reasons + $language.Reasons
+    )
 }
 
 function Assert-SynchronizationDeadline {
