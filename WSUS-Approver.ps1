@@ -30,6 +30,13 @@
 .PARAMETER NoSync
     Do not start a new synchronization. An existing synchronization is still awaited.
 
+.PARAMETER WhatIf
+    Report proposed WSUS mutations without performing them. Existing
+    synchronizations are still awaited; policy simulation is not implemented.
+
+.PARAMETER Confirm
+    Request native PowerShell confirmation before WSUS mutations.
+
 .PARAMETER AutoApprove
     Request automatic approval. This is not implemented and is rejected.
 
@@ -42,9 +49,18 @@
 .NOTES
     The script logs its actions to a uniquely named log file in the 'logs' directory under its root.
     Its per-execution logs older than 30 days are removed on a best-effort basis at startup.
-    Synchronization is enabled by default and is a WSUS write, not a simulation.
+    Synchronization is enabled by default and is a WSUS write. -WhatIf prevents
+    a new synchronization and any future update mutations; local diagnostics
+    and log retention still run. If synchronization is already active, it is
+    not started or stopped, and the script waits for it to finish.
+    Any future policy simulation will use the current WSUS catalogue, not
+    hypothetical updates from a synchronization this run did not start.
+    Update policy simulation is not implemented.
     The wait is limited to two hours, polling every ten seconds to limit API load.
-    DryRun has been removed; native WhatIf and Confirm are not implemented yet.
+    Native -Confirm requests confirmation; the default ConfirmPreference does
+    not prompt for this medium-impact operation during ordinary unattended runs.
+    A lower ConfirmPreference can prompt even when -Confirm is not specified.
+    DryRun is obsolete; use -WhatIf to suppress WSUS writes.
     Legacy switches are rejected. Replace Decline* booleans with the allowed
     category list, RestrictToLanguages with AllowedLanguages, and Reset with
     ReevaluateDeclined when restoration becomes available.
@@ -52,6 +68,9 @@
     and unsupported names return code 20. IncludeUpgrades requires AutoApprove.
     Use WSUS maintenance tools separately; no update deletion or cleanup is performed.
     Unsupported runtimes are rejected; the script never relaunches itself.
+    Invalid or obsolete parameter names are rejected by PowerShell's native
+    parameter binder before the script body runs, so those errors are not
+    logged and do not receive a standardized exit code. This includes DryRun.
     Exit codes: 0 success; 1 unexpected; 10 OS; 11 edition; 12 version; 13 architecture;
     14 missing WSUS module; 15 module load; 20 parameter configuration; 30 connection;
     31 permissions; 40 synchronization failure; 41 synchronization timeout;
@@ -62,11 +81,23 @@
 
 
 .EXAMPLE
-    .\WSUS-Approver.ps1 -AllowedCategories X64 -NoSync
+    .\WSUS-Approver.ps1 -AllowedCategories X64
 
-    Validates configuration and does not start synchronization. Update processing
-    is gated and returns exit code 50.
+    Starts synchronization if idle. Update processing remains gated and returns
+    exit code 50.
+
+.EXAMPLE
+    .\WSUS-Approver.ps1 -AllowedCategories X64 -WhatIf
+
+    Reports the proposed synchronization but does not start it. The existing
+    catalogue is used; policy simulation is not yet implemented.
+
+.EXAMPLE
+    .\WSUS-Approver.ps1 -AllowedCategories X64 -Confirm
+
+    Requests native PowerShell confirmation before starting synchronization.
 #>
+[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param (
     [string]$WsusServer = 'localhost',
     [int]$Port = 8530,
@@ -92,7 +123,6 @@ $script:logFile = Join-Path $script:logFolder (
 $script:diagnosticsLogAvailable = $false
 $script:currentStage = 'startup'
 $script:mutationAttempted = $false
-$script:unrecognizedArguments = @($args)
 
 #region Function Definitions
 function Log {
@@ -110,7 +140,11 @@ function Log {
 
     if ($script:diagnosticsLogAvailable) {
         try {
-            Add-Content -Path $script:logFile -Value $logEntry -Encoding UTF8 -ErrorAction Stop
+            [System.IO.File]::AppendAllText(
+                $script:logFile,
+                ($logEntry + [Environment]::NewLine),
+                [System.Text.Encoding]::UTF8
+            )
         }
         catch {
             # Stop attempting file writes after the first failure, but keep
@@ -227,11 +261,9 @@ function Get-ExitCodeRemediation {
 
 function Start-DiagnosticLogging {
     try {
-        if (-not (Test-Path -LiteralPath $script:logFolder)) {
-            New-Item -ItemType Directory -Path $script:logFolder -Force -ErrorAction Stop | Out-Null
-        }
-
-        New-Item -ItemType File -Path $script:logFile -ErrorAction Stop | Out-Null
+        $null = [System.IO.Directory]::CreateDirectory($script:logFolder)
+        $logStream = [System.IO.File]::Create($script:logFile)
+        $logStream.Dispose()
         $script:diagnosticsLogAvailable = $true
     }
     catch {
@@ -257,7 +289,7 @@ function Remove-ExpiredDiagnosticLogs {
             if ($file.Name -match '^wsus-approver_\d{8}_\d{6}_\d{3}_[0-9a-f]{32}\.log$' -and
                 $file.FullName -ne $script:logFile -and $file.LastWriteTimeUtc -lt $cutoff) {
                 try {
-                    $null = Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
+                    [System.IO.File]::Delete($file.FullName)
                 }
                 catch {
                     # A locked or inaccessible old log must not stop the run.
@@ -279,7 +311,13 @@ function Write-FailureDiagnostic {
         [int]$ExitCode
     )
 
-    $message = 'Failure (exit code {0}): {1}' -f $ExitCode, $ErrorRecord.Exception.Message
+    if ($script:currentStage -eq 'synchronization') {
+        $message = 'Failed synchronization operation (exit code {0}): {1}' -f
+            $ExitCode, $ErrorRecord.Exception.Message
+    }
+    else {
+        $message = 'Failure (exit code {0}): {1}' -f $ExitCode, $ErrorRecord.Exception.Message
+    }
     Log $message -ForegroundColor Red
     Write-Error -Message $message -ErrorId 'WSUSApprover.Failure' -ErrorAction Continue
     Log ('Exception type: {0}' -f $ErrorRecord.Exception.GetType().FullName) -ForegroundColor Red
@@ -353,9 +391,13 @@ function Assert-SynchronizationDeadline {
 }
 
 function Invoke-WsusSynchronization {
+    [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
     param (
         [Parameter(Mandatory = $true)]
         $Subscription,
+        [string]$WsusServer = 'localhost',
+        [int]$Port = 8530,
+        [switch]$UseSSL,
         [switch]$SkipStart,
         [timespan]$Timeout = ([timespan]::FromHours(2)),
         [int]$PollingSeconds = 10
@@ -366,7 +408,7 @@ function Invoke-WsusSynchronization {
     Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
 
     if ($status -eq 'NotProcessing' -and $SkipStart) {
-        Log 'NoSync: no synchronization is running; no new synchronization will be started.'
+        Log 'Skipped operation (NoSync): no synchronization is running and no new synchronization was requested.'
         return
     }
 
@@ -374,33 +416,77 @@ function Invoke-WsusSynchronization {
         throw (New-ExitCodeException -ExitCode 40 -Message ('Unrecognized synchronization status: {0}.' -f $status))
     }
 
-    # Capture the previous history identity before starting or waiting, so an
-    # old successful result cannot be mistaken for this synchronization.
-    $previous = $Subscription.GetLastSynchronizationInfo()
-    Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
-    $previousId = if ($null -ne $previous) { [string]$previous.Id } else { '' }
-    $previousResult = if ($null -ne $previous) { [string]$previous.Result } else { '' }
     $startedHere = $false
+    $startWasAuthorized = $false
 
     if ($status -eq 'NotProcessing') {
-        # Another administrator or scheduled job may have started a sync while
-        # history was being read. The WSUS start call remains the final arbiter.
+        $target = 'WSUS server {0}:{1} (SSL={2})' -f $WsusServer, $Port, $UseSSL.IsPresent
+        $action = 'Start WSUS synchronization'
+        Log ('Proposed operation: {0} on {1}.' -f $action, $target) -ForegroundColor Cyan
+
+        $startWasAuthorized = $PSCmdlet.ShouldProcess($target, $action)
+        Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
+
+        if (-not $startWasAuthorized) {
+            if ($WhatIfPreference) {
+                Log ('Skipped operation (WhatIf): {0} on {1} was not performed.' -f $action, $target) -ForegroundColor Yellow
+            }
+            else {
+                Log ('Skipped operation (confirmation declined): {0} on {1} was not performed.' -f $action, $target) -ForegroundColor Yellow
+            }
+
+            return
+        }
+
+        Log ('Authorized operation: {0} on {1}.' -f $action, $target) -ForegroundColor Cyan
+
+        # Capture history after authorization and before the write. Rechecking
+        # status after the prompt catches a synchronization started meanwhile.
+        $previous = $Subscription.GetLastSynchronizationInfo()
+        Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
+        $previousId = if ($null -ne $previous) { [string]$previous.Id } else { '' }
+        $previousResult = if ($null -ne $previous) { [string]$previous.Result } else { '' }
+
         $status = [string]$Subscription.GetSynchronizationStatus()
         Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
         if ($status -eq 'NotProcessing') {
-            Log 'Starting synchronization...'
+            Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
+            Log ('Attempting operation: {0} on {1}.' -f $action, $target) -ForegroundColor Cyan
             Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
             $null = $Subscription.StartSynchronization()
             Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
             $startedHere = $true
         }
+        elseif ($status -in @('Running', 'Stopping')) {
+            Log ('Synchronization became {0} before the authorized start; it will be left untouched.' -f $status) -ForegroundColor Yellow
+        }
+        else {
+            throw (New-ExitCodeException -ExitCode 40 -Message ('Unrecognized synchronization status after authorization: {0}.' -f $status))
+        }
+    }
+    else {
+        # Capture the active synchronization's prior result before waiting so
+        # an old successful record cannot be mistaken for the current run.
+        $previous = $Subscription.GetLastSynchronizationInfo()
+        Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
+        $previousId = if ($null -ne $previous) { [string]$previous.Id } else { '' }
+        $previousResult = if ($null -ne $previous) { [string]$previous.Result } else { '' }
     }
 
     if (-not $startedHere) {
         if ($status -notin @('Running', 'Stopping')) {
             throw (New-ExitCodeException -ExitCode 40 -Message ('Unrecognized synchronization status: {0}.' -f $status))
         }
-        Log ('Synchronization is already {0}; waiting without starting another.' -f $status)
+
+        if ($SkipStart) {
+            Log ('Skipped operation (NoSync): synchronization is already {0}; waiting without starting another.' -f $status) -ForegroundColor Yellow
+        }
+        elseif ($startWasAuthorized) {
+            Log ('Synchronization is now {0}; waiting without starting another.' -f $status)
+        }
+        else {
+            Log ('Synchronization is already {0}; waiting without starting another.' -f $status)
+        }
     }
 
     while ($true) {
@@ -421,7 +507,12 @@ function Invoke-WsusSynchronization {
             if ($isNewResult) {
                 if ([string]$result.Result -eq 'Succeeded') {
                     Assert-SynchronizationDeadline -Timer $timer -Timeout $Timeout
-                    Log ('Synchronization succeeded (history ID {0}).' -f $result.Id)
+                    if ($startedHere) {
+                        Log ('Synchronization completed successfully (history ID {0}).' -f $result.Id) -ForegroundColor Green
+                    }
+                    else {
+                        Log ('Observed synchronization completed successfully (history ID {0}).' -f $result.Id) -ForegroundColor Green
+                    }
                     return
                 }
 
@@ -475,12 +566,6 @@ function Invoke-WSUSApprover {
             Remove-ExpiredDiagnosticLogs
         }
 
-        # Basic scripts otherwise collect unknown switches in $args, which
-        # could silently turn an old DryRun or WhatIf invocation into a write.
-        if ($script:unrecognizedArguments.Count -gt 0) {
-            throw (New-ExitCodeException -ExitCode 20 -Message 'Unrecognized arguments or legacy parameters were supplied. DryRun, WhatIf, and Confirm are not supported; see the migration guidance.')
-        }
-
         if ([string]::IsNullOrWhiteSpace($WsusServer) -or $Port -lt 1 -or $Port -gt 65535) {
             throw (New-ExitCodeException -ExitCode 20 -Message 'WSUS server and port configuration is invalid.')
         }
@@ -492,6 +577,10 @@ function Invoke-WSUSApprover {
             $WsusServer, $Port, $UseSSL.IsPresent, ($policy.Categories -join ', '), $languageSummary)
         Log ('Policy: synchronization={0}; policy declination=enabled but unavailable; auto-approval={1}; upgrades={2}; reevaluation={3}' -f
             (-not $NoSync), $AutoApprove.IsPresent, $IncludeUpgrades.IsPresent, $ReevaluateDeclined.IsPresent)
+        if ($WhatIfPreference) {
+            Log 'WhatIf is enabled: no WSUS mutation will be performed by this run. Diagnostic logging and local log retention continue.'
+            Log 'Any future policy simulation will use the current WSUS catalogue, not hypothetical updates from a synchronization this run did not start. Policy simulation is not implemented.'
+        }
 
         $runtimeResult = Test-RuntimePrerequisites -Runtime $runtime
         if ($runtimeResult.ExitCode -ne 0) {
@@ -550,10 +639,11 @@ function Invoke-WSUSApprover {
         }
 
         $script:currentStage = 'synchronization'
-        Invoke-WsusSynchronization -Subscription $subscription -SkipStart:$NoSync
+        Invoke-WsusSynchronization -Subscription $subscription -WsusServer $WsusServer -Port $Port `
+            -UseSSL:$UseSSL -SkipStart:$NoSync
 
         $script:currentStage = 'processing'
-        throw (New-ExitCodeException -ExitCode 50 -Message 'Policy-based update processing is not implemented; no updates were declined, approved, restored, or deleted.')
+        throw (New-ExitCodeException -ExitCode 50 -Message 'Policy-based update processing and policy simulation are not implemented; no updates were declined, approved, restored, or deleted.')
     }
     catch {
         $errorRecord = $_

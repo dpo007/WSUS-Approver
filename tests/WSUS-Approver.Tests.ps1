@@ -31,7 +31,11 @@ $script:historyCalls = 0
 
 function Write-TestOperation {
     param([string]$Name)
-    Add-Content -LiteralPath $env:WSUS_APPROVER_TEST_OPERATIONS -Value $Name
+    [System.IO.File]::AppendAllText(
+        $env:WSUS_APPROVER_TEST_OPERATIONS,
+        ($Name + [Environment]::NewLine),
+        [System.Text.Encoding]::UTF8
+    )
 }
 
 function Start-Sleep {
@@ -81,7 +85,7 @@ function Get-WsusServer {
             return 'Running'
         }
 
-        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'raceRunning' -and $script:statusCalls -eq 2) {
+        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'raceDuringAuthorization' -and $script:statusCalls -eq 2) {
             return 'Running'
         }
 
@@ -168,8 +172,13 @@ Export-ModuleMember -Function Get-WsusServer, Start-Sleep
             [switch]$CheckEmptyLanguages,
             [switch]$CheckTimeout,
             [switch]$CheckSimulatedDeadline,
+            [switch]$CheckWhatIfOutput,
+            [switch]$CheckAuthorizationDeadline,
+            [switch]$CheckDeadlineDuringAttemptLog,
+            [switch]$CheckConfirmPreference,
             [switch]$NoSyncForDeadline,
             [switch]$CheckPartialFailure,
+            [string[]]$Responses = @(),
             [string[]]$Arguments = @('-WsusServer', 'wsus.invalid', '-Port', '8530', '-AllowedCategories', 'X64', '-NoSync')
         )
 
@@ -196,7 +205,11 @@ Export-ModuleMember -Function Get-WsusServer, Start-Sleep
             }
             $ErrorActionPreference = 'Continue'
             $stderrPath = Join-Path $script:fixtureRoot 'stderr.txt'
-            if ($CheckOutputShape -or $CheckEmptyLanguages -or $CheckTimeout -or $CheckSimulatedDeadline -or $CheckPartialFailure) {
+            $launchPath = $script:fixtureScript
+            $launchArguments = $Arguments
+            if ($CheckOutputShape -or $CheckEmptyLanguages -or $CheckTimeout -or $CheckSimulatedDeadline -or
+                $CheckWhatIfOutput -or $CheckAuthorizationDeadline -or $CheckDeadlineDuringAttemptLog -or
+                $CheckConfirmPreference -or $CheckPartialFailure) {
                 $wrapperPath = Join-Path $script:fixtureRoot 'CheckOutputShape.ps1'
                 @'
 param([string]$Target, [string]$Mode)
@@ -206,14 +219,68 @@ if ($Mode -eq 'emptyLanguages') {
 elseif ($Mode -eq 'deadlineNoSync') {
     . $Target -WsusServer 'wsus.invalid' -Port 8530 -AllowedCategories X64 -NoSync
 }
+elseif ($Mode -eq 'whatIfOutput') {
+    . $Target -WsusServer 'wsus.invalid' -Port 8530 -AllowedCategories X64 -WhatIf
+    $WhatIfPreference = $true
+}
+elseif ($Mode -eq 'confirmPreference') {
+    $ConfirmPreference = 'Low'
+    . $Target -WsusServer 'wsus.invalid' -Port 8530 -AllowedCategories X64
+}
+elseif ($Mode -eq 'authorizationDeadline') {
+    $ConfirmPreference = 'Low'
+    . $Target -WsusServer 'wsus.invalid' -Port 8530 -AllowedCategories X64
+}
+elseif ($Mode -eq 'deadlineDuringAttemptLog') {
+    . $Target -WsusServer 'wsus.invalid' -Port 8530 -AllowedCategories X64
+}
 else {
     . $Target -WsusServer 'wsus.invalid' -Port 8530 -AllowedCategories X64
 }
 if ($Mode -eq 'timeout') {
     $syncImplementation = ${function:Invoke-WsusSynchronization}
     function Invoke-WsusSynchronization {
-        param($Subscription, [switch]$SkipStart)
-        & $syncImplementation -Subscription $Subscription -SkipStart:$SkipStart -Timeout ([timespan]::Zero)
+        param($Subscription, [string]$WsusServer, [int]$Port, [switch]$UseSSL, [switch]$SkipStart)
+        & $syncImplementation -Subscription $Subscription -WsusServer $WsusServer -Port $Port `
+            -UseSSL:$UseSSL -SkipStart:$SkipStart -Timeout ([timespan]::Zero)
+    }
+}
+if ($Mode -eq 'authorizationDeadline') {
+    $deadlineImplementation = ${function:Assert-SynchronizationDeadline}
+    $script:deadlineCheckCalls = 0
+    function Assert-SynchronizationDeadline {
+        param($Timer, [timespan]$Timeout)
+        $script:deadlineCheckCalls++
+        if ($script:deadlineCheckCalls -eq 2) {
+            # Simulate the deadline expiring during confirmation without a real-time wait.
+            $Timeout = [timespan]::Zero
+        }
+        & $deadlineImplementation -Timer $Timer -Timeout $Timeout
+    }
+}
+if ($Mode -eq 'deadlineDuringAttemptLog') {
+    $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '0'
+    $deadlineImplementation = ${function:Assert-SynchronizationDeadline}
+    function Assert-SynchronizationDeadline {
+        param($Timer, [timespan]$Timeout)
+        if ($env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED -eq '1') {
+            $Timeout = [timespan]::Zero
+        }
+        & $deadlineImplementation -Timer $Timer -Timeout $Timeout
+    }
+
+    $logImplementation = ${function:Log}
+    function Log {
+        param (
+            [string]$Message,
+            [System.ConsoleColor]$ForegroundColor = [System.ConsoleColor]::Gray
+        )
+
+        & $logImplementation -Message $Message -ForegroundColor $ForegroundColor
+        if ($Message -like 'Attempting operation: Start WSUS synchronization*') {
+            # Simulate the deadline expiring while the diagnostic entry is written.
+            $env:WSUS_APPROVER_TEST_DEADLINE_EXPIRED = '1'
+        }
     }
 }
 if ($Mode -in @('deadline', 'deadlineNoSync')) {
@@ -229,7 +296,7 @@ if ($Mode -in @('deadline', 'deadlineNoSync')) {
 }
 if ($Mode -eq 'partialFailure') {
     function Invoke-WsusSynchronization {
-        param($Subscription, [switch]$SkipStart)
+        param($Subscription, [string]$WsusServer, [int]$Port, [switch]$UseSSL, [switch]$SkipStart)
         $script:currentStage = 'processing'
         $script:mutationAttempted = $true
         throw [System.UnauthorizedAccessException]::new('Simulated permission failure after a mutation attempt')
@@ -242,14 +309,104 @@ if ($result.Count -ne 1 -or $result[0] -isnot [int]) {
 }
 exit $result[0]
 '@ | Set-Content -LiteralPath $wrapperPath -Encoding ASCII
-                $mode = if ($CheckEmptyLanguages) { 'emptyLanguages' } elseif ($CheckTimeout) { 'timeout' } elseif ($CheckSimulatedDeadline -and $NoSyncForDeadline) { 'deadlineNoSync' } elseif ($CheckSimulatedDeadline) { 'deadline' } elseif ($CheckPartialFailure) { 'partialFailure' } else { 'shape' }
-                $output = & $PowerShellPath -NoLogo -NoProfile -File $wrapperPath $script:fixtureScript $mode 2> $stderrPath
+                if ($CheckEmptyLanguages) {
+                    $mode = 'emptyLanguages'
+                }
+                elseif ($CheckTimeout) {
+                    $mode = 'timeout'
+                }
+                elseif ($CheckSimulatedDeadline -and $NoSyncForDeadline) {
+                    $mode = 'deadlineNoSync'
+                }
+                elseif ($CheckSimulatedDeadline) {
+                    $mode = 'deadline'
+                }
+                elseif ($CheckWhatIfOutput) {
+                    $mode = 'whatIfOutput'
+                }
+                elseif ($CheckAuthorizationDeadline) {
+                    $mode = 'authorizationDeadline'
+                }
+                elseif ($CheckDeadlineDuringAttemptLog) {
+                    $mode = 'deadlineDuringAttemptLog'
+                }
+                elseif ($CheckConfirmPreference) {
+                    $mode = 'confirmPreference'
+                }
+                elseif ($CheckPartialFailure) {
+                    $mode = 'partialFailure'
+                }
+                else {
+                    $mode = 'shape'
+                }
+                $launchPath = $wrapperPath
+                $launchArguments = @($script:fixtureScript, $mode)
             }
-            else {
-                $output = & $PowerShellPath -NoLogo -NoProfile -File $script:fixtureScript @Arguments 2> $stderrPath
+
+            $processArguments = @('-NoLogo', '-NoProfile', '-File', $launchPath) + $launchArguments
+            $quotedArguments = foreach ($argument in $processArguments) {
+                $quotedArgument = [regex]::Replace([string]$argument, '(\\*)"', '$1$1\"')
+                $quotedArgument = [regex]::Replace($quotedArgument, '(\\+)$', '$1$1')
+                '"{0}"' -f $quotedArgument
             }
-            $processExitCode = $LASTEXITCODE
-            $stderr = Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue
+
+            $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $startInfo.FileName = $PowerShellPath
+            $startInfo.Arguments = $quotedArguments -join ' '
+            $startInfo.UseShellExecute = $false
+            $startInfo.CreateNoWindow = $true
+            $startInfo.RedirectStandardInput = $true
+            $startInfo.RedirectStandardOutput = $true
+            $startInfo.RedirectStandardError = $true
+
+            $childProcess = New-Object System.Diagnostics.Process
+            $childProcess.StartInfo = $startInfo
+            $processStarted = $false
+            try {
+                $processStarted = $childProcess.Start()
+                if (-not $processStarted) {
+                    throw ('Could not start PowerShell process "{0}".' -f $PowerShellPath)
+                }
+
+                $standardOutputTask = $childProcess.StandardOutput.ReadToEndAsync()
+                $standardErrorTask = $childProcess.StandardError.ReadToEndAsync()
+
+                foreach ($response in $Responses) {
+                    $childProcess.StandardInput.WriteLine($response)
+                }
+                $childProcess.StandardInput.Close()
+
+                $processTimeoutSeconds = 15
+                if (-not $childProcess.WaitForExit($processTimeoutSeconds * 1000)) {
+                    $childProcessId = $childProcess.Id
+                    Stop-Process -Id $childProcessId -Force -ErrorAction SilentlyContinue
+                    if (-not $childProcess.WaitForExit(5000)) {
+                        throw ('PowerShell subprocess {0} did not exit after termination.' -f $childProcessId)
+                    }
+
+                    $standardOutput = $standardOutputTask.Result
+                    $standardError = $standardErrorTask.Result
+                    throw ('PowerShell subprocess {0} exceeded its {1}-second test timeout. Output: {2}{3}' -f
+                        $childProcessId, $processTimeoutSeconds, $standardOutput, $standardError)
+                }
+
+                $standardOutput = $standardOutputTask.Result
+                $standardError = $standardErrorTask.Result
+                $processExitCode = $childProcess.ExitCode
+            }
+            finally {
+                if ($processStarted) {
+                    if (-not $childProcess.HasExited) {
+                        Stop-Process -Id $childProcess.Id -Force -ErrorAction SilentlyContinue
+                        $null = $childProcess.WaitForExit(5000)
+                    }
+                    $childProcess.Dispose()
+                }
+            }
+
+            [System.IO.File]::WriteAllText($stderrPath, $standardError)
+            $stderr = $standardError
+            $output = $standardOutput -split '\r?\n'
             return [pscustomobject]@{
                 ExitCode = $processExitCode
                 Output = ((@($output | ForEach-Object { $_.ToString() }) -join "`n") + "`n" + $stderr)
@@ -422,22 +579,50 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $result.Operations.Count | Should -Be 0
         }
 
-        It 'rejects unsupported switch <Switch> before any WSUS operation' -TestCases @(
-            @{ Switch = '-DryRun' },
-            @{ Switch = '-WhatIf' },
-            @{ Switch = '-Confirm' },
-            @{ Switch = '-DeclineOnly' },
-            @{ Switch = '-UnknownOption' }
+        It 'rejects obsolete or unsupported parameter <Parameter> through native parameter binding' -TestCases @(
+            @{ Parameter = '-DryRun' },
+            @{ Parameter = '-DeclineOnly' },
+            @{ Parameter = '-UnknownOption' }
         ) {
-            param($Switch)
+            param($Parameter)
 
             $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
                 -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
-                -Arguments @('-AllowedCategories', 'X64', $Switch)
+                -Arguments @('-AllowedCategories', 'X64', $Parameter)
 
-            $result.ExitCode | Should -Be 20
-            $result.Output | Should -Match 'Unrecognized arguments or legacy parameters'
+            $result.ExitCode | Should -Be 1
+            $result.Output | Should -Match ('parameter cannot be found that matches parameter name ''{0}''' -f $Parameter.TrimStart('-'))
             $result.Operations.Count | Should -Be 0
+            $result.LogFiles.Count | Should -Be 0
+        }
+
+        It 'rejects a non-numeric port through native parameter binding before diagnostics initialize' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-Port', 'not-a-port')
+
+            $result.ExitCode | Should -Be 1
+            $result.Output | Should -Match 'ParameterArgumentTransformationError'
+            $result.Output | Should -Match 'Port'
+            $result.Operations.Count | Should -Be 0
+            $result.LogFiles.Count | Should -Be 0
+        }
+
+        It 'uses native abbreviation rules for common and public parameters' {
+            $whatIfResult = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-WhatI')
+
+            $whatIfResult.ExitCode | Should -Be 50
+            $whatIfResult.Operations | Should -Not -Contain 'start'
+            $whatIfResult.Output | Should -Match 'Skipped operation \(WhatIf\)'
+
+            $serverAbbreviationResult = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-W', 'wsus.invalid', '-NoSync')
+
+            $serverAbbreviationResult.ExitCode | Should -Be 50
+            $serverAbbreviationResult.Output | Should -Match 'server=wsus.invalid'
         }
 
         It 'logs normalized effective configuration and defaults' {
@@ -488,8 +673,158 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $result.ExitCode | Should -Be 50
             $result.Operations | Should -Contain 'start'
             $result.Operations | Should -Not -Contain 'GetUpdates'
-            $result.Output | Should -Match 'Synchronization succeeded'
+            $result.Output | Should -Match 'Proposed operation: Start WSUS synchronization'
+            $result.Output | Should -Match 'Authorized operation: Start WSUS synchronization'
+            $result.Output | Should -Match 'Attempting operation: Start WSUS synchronization'
+            $result.Output | Should -Match 'Synchronization completed successfully'
+            $result.Output | Should -Not -Match 'Are you sure'
             $result.Output | Should -Match 'policy declination=enabled but unavailable'
+        }
+
+        It 'supports native WhatIf, reports the existing-catalogue limitation, and never starts synchronization' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-WhatIf')
+
+            $result.ExitCode | Should -Be 50
+            $result.Output | Should -Match 'What if: Performing the operation'
+            $result.Output | Should -Match 'Skipped operation \(WhatIf\)'
+            $result.Output | Should -Match 'current WSUS catalogue'
+            $result.Output | Should -Match 'Policy simulation is not implemented'
+            $result.Output | Should -Not -Match 'Synchronization completed successfully'
+            $result.Operations | Should -Not -Contain 'start'
+            $result.Operations | Should -Not -Contain 'sleep'
+            $result.Operations | Should -Not -Contain 'GetUpdates'
+
+            $log = Get-Content -LiteralPath $result.LogFiles[0].FullName -Raw
+            $log | Should -Match 'Proposed operation: Start WSUS synchronization'
+            $log | Should -Match 'Skipped operation \(WhatIf\)'
+            $log | Should -Not -Match 'Attempting operation: Start WSUS synchronization'
+        }
+
+        It 'continues local diagnostic logging and retention under WhatIf' {
+            $logsPath = Join-Path $script:fixtureRoot 'logs'
+            $null = New-Item -ItemType Directory -Path $logsPath -Force
+            $expiredLogPath = Join-Path $logsPath (
+                'wsus-approver_20200101_000000_000_{0}.log' -f [guid]::Empty.ToString('N')
+            )
+            [System.IO.File]::WriteAllText($expiredLogPath, 'expired')
+            [System.IO.File]::SetLastWriteTimeUtc($expiredLogPath, [DateTime]::UtcNow.AddDays(-31))
+
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot -KeepLogs `
+                -Arguments @('-AllowedCategories', 'X64', '-WhatIf', '-NoSync')
+
+            $result.ExitCode | Should -Be 50
+            (Test-Path -LiteralPath $expiredLogPath) | Should -BeFalse
+            @($result.LogFiles | Where-Object { $_.Length -gt 0 }).Count | Should -BeGreaterThan 0
+            $result.Output | Should -Not -Match 'What if: Performing the operation'
+        }
+
+        It 'does not request synchronization when WhatIf is combined with NoSync' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-WhatIf', '-NoSync')
+
+            $result.ExitCode | Should -Be 50
+            $result.Output | Should -Match 'Skipped operation \(NoSync\)'
+            $result.Output | Should -Not -Match 'What if: Performing the operation'
+            $result.Operations | Should -Not -Contain 'start'
+            $result.Operations | Should -Not -Contain 'history'
+        }
+
+        It 'does not prompt for a synchronization that NoSync did not request' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-Confirm')
+
+            $result.ExitCode | Should -Be 50
+            $result.Output | Should -Match 'Skipped operation \(NoSync\)'
+            $result.Output | Should -Not -Match 'Are you sure'
+            $result.Output | Should -Not -Match 'What if: Performing the operation'
+            $result.Operations | Should -Not -Contain 'start'
+        }
+
+        It 'does not start or stop an already-running synchronization under WhatIf' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'alreadyRunning' -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-WhatIf')
+
+            $result.ExitCode | Should -Be 50
+            $result.Operations | Should -Not -Contain 'start'
+            $result.Output | Should -Match 'Synchronization is already Running; waiting without starting another'
+            $result.Output | Should -Match 'Observed synchronization completed successfully'
+            $result.Output | Should -Not -Match 'Skipped operation \(WhatIf\)'
+        }
+
+        It 'starts synchronization after native confirmation is accepted' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -Responses @('Y') `
+                -Arguments @('-AllowedCategories', 'X64', '-Confirm')
+
+            $result.ExitCode | Should -Be 50
+            $result.Operations | Should -Contain 'start'
+            $result.Output | Should -Match 'Authorized operation: Start WSUS synchronization'
+            $result.Output | Should -Match 'Synchronization completed successfully'
+        }
+
+        It 'logs a declined native confirmation as skipped and never waits for a sync that was not started' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -Responses @('N') `
+                -Arguments @('-AllowedCategories', 'X64', '-Confirm')
+
+            $result.ExitCode | Should -Be 50
+            $result.Operations | Should -Not -Contain 'start'
+            $result.Operations | Should -Not -Contain 'sleep'
+            $result.Output | Should -Match 'Skipped operation \(confirmation declined\)'
+            $result.Output | Should -Not -Match 'Attempting operation: Start WSUS synchronization'
+            $result.Output | Should -Not -Match 'Synchronization completed successfully'
+        }
+
+        It 'honors a lower ConfirmPreference without requiring the Confirm switch' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -CheckConfirmPreference -Responses @('Y')
+
+            $result.ExitCode | Should -Be 50
+            $result.Operations | Should -Contain 'start'
+            $result.Output | Should -Match 'Authorized operation: Start WSUS synchronization'
+            $result.Output | Should -Not -Match 'Unexpected success stream'
+        }
+
+        It 'keeps native WhatIf messages out of the function integer return value' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot -CheckWhatIfOutput
+
+            $result.ExitCode | Should -Be 50
+            $result.Output | Should -Not -Match 'Unexpected success stream'
+            $result.Operations | Should -Not -Contain 'start'
+        }
+
+        It 'enforces the synchronization deadline if it expires during confirmation' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -CheckAuthorizationDeadline -Responses @('Y')
+
+            $result.ExitCode | Should -Be 41
+            $result.Output | Should -Match 'Synchronization did not complete within two hours'
+            $result.Operations | Should -Not -Contain 'start'
+            $result.Operations | Should -Not -Contain 'sleep'
+        }
+
+        It 'rechecks the deadline after attempt logging and before the synchronization write' {
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario 'success' -ModulePath $script:fixtureModuleRoot `
+                -CheckDeadlineDuringAttemptLog
+
+            $result.ExitCode | Should -Be 41 -Because $result.Output
+            $result.Output | Should -Match 'Attempting operation: Start WSUS synchronization'
+            $result.Output | Should -Match 'Synchronization did not complete within two hours'
+            $result.Operations | Should -Not -Contain 'start'
+            $result.Operations | Should -Not -Contain 'sleep'
+            $result.Output | Should -Not -Match 'Synchronization completed successfully'
         }
 
         It 'polls running and stopping states before accepting the result' {
@@ -499,7 +834,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
 
             $result.ExitCode | Should -Be 50
             @($result.Operations | Where-Object { $_ -eq 'sleep' }).Count | Should -Be 2
-            $result.Output | Should -Match 'Synchronization succeeded'
+            $result.Output | Should -Match 'Synchronization completed successfully'
         }
 
         It 'waits for an existing synchronization without starting another when NoSync is <Skip>' -TestCases @(
@@ -514,17 +849,23 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $result.ExitCode | Should -Be 50
             $result.Operations | Should -Not -Contain 'start'
             $result.Output | Should -Match 'already Running'
-            $result.Output | Should -Match 'Synchronization succeeded'
+            $result.Output | Should -Match 'Observed synchronization completed successfully'
+            if ($Skip) {
+                $result.Output | Should -Match 'Skipped operation \(NoSync\)'
+            }
         }
 
-        It 'does not start a sync that begins while history is being read' {
+        It 'does not start a sync that begins while native confirmation is pending' {
             $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
-                -Scenario 'raceRunning' -ModulePath $script:fixtureModuleRoot `
-                -Arguments @('-AllowedCategories', 'X64')
+                -Scenario 'raceDuringAuthorization' -ModulePath $script:fixtureModuleRoot `
+                -Responses @('Y') `
+                -Arguments @('-AllowedCategories', 'X64', '-Confirm')
 
             $result.ExitCode | Should -Be 50
             $result.Operations | Should -Not -Contain 'start'
-            $result.Output | Should -Match 'already Running'
+            $result.Output | Should -Match 'Synchronization became Running before the authorized start'
+            $result.Output | Should -Match 'Synchronization is now Running'
+            $result.Output | Should -Match 'Observed synchronization completed successfully'
         }
 
         It 'returns code 40 for <Scenario> and never processes updates' -TestCases @(
@@ -542,6 +883,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $result.ExitCode | Should -Be 40
             $result.Output | Should -Match ('result {0}' -f $Expected)
             $result.Output | Should -Match 'Test synchronization detail'
+            $result.Output | Should -Match 'Failed synchronization operation'
             $result.Operations | Should -Not -Contain 'GetUpdates'
         }
 
@@ -569,7 +911,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
                 -CheckSimulatedDeadline -NoSyncForDeadline:$NoSync
 
             $result.ExitCode | Should -Be 41
-            $result.Output | Should -Not -Match 'Synchronization succeeded'
+            $result.Output | Should -Not -Match 'Synchronization completed successfully'
             $result.Operations | Should -Not -Contain 'GetUpdates'
             @($result.Operations | Where-Object { $_ -eq 'status' }).Count | Should -Be $StatusCalls
             @($result.Operations | Where-Object { $_ -eq 'history' }).Count | Should -Be $HistoryCalls
@@ -755,7 +1097,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             -Scenario 'success' -ModulePath $script:fixtureModuleRoot
 
         $result.ExitCode | Should -Be 50
-        $result.Output | Should -Match 'Policy-based update processing is not implemented'
+        $result.Output | Should -Match 'Policy-based update processing and policy simulation are not implemented'
         $result.Operations | Should -Not -Contain 'GetUpdates'
         $result.Operations | Should -Not -Contain 'start'
         $result.Operations | Should -Not -Contain 'history'
@@ -766,7 +1108,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             -Scenario 'success' -ModulePath $script:fixtureModuleRoot -CheckOutputShape
 
         $result.ExitCode | Should -Be 50
-        $result.Output | Should -Match 'Starting synchronization'
+        $result.Output | Should -Match 'Proposed operation: Start WSUS synchronization'
         $result.Output | Should -Not -Match 'Unexpected success stream'
     }
 
@@ -794,7 +1136,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             -Scenario 'success' -ModulePath $script:fixtureModuleRoot
 
         $result.ExitCode | Should -Be 50
-        $result.Output | Should -Match 'Policy-based update processing is not implemented'
+        $result.Output | Should -Match 'Policy-based update processing and policy simulation are not implemented'
         $result.LogFiles.Count | Should -Be 1
         Get-Content -LiteralPath $result.LogFiles[0].FullName -Raw | Should -Match 'Environment: OS=Microsoft Windows .+; Edition=Desktop; PowerShell=5.1'
         Get-Content -LiteralPath $result.LogFiles[0].FullName -Raw | Should -Match 'Exit code: 50'
@@ -810,7 +1152,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
     }
 
     It 'continues on stderr and preserves exit code <ExpectedCode> when an initialized log becomes unwritable' -TestCases @(
-        @{ Scenario = 'appendFailureSuccess'; ExpectedCode = 50; ExpectedMessage = 'Policy-based update processing is not implemented' },
+        @{ Scenario = 'appendFailureSuccess'; ExpectedCode = 50; ExpectedMessage = 'exit code 50' },
         @{ Scenario = 'appendFailureConnection'; ExpectedCode = 30; ExpectedMessage = 'Test WSUS endpoint unavailable' }
     ) {
         param($Scenario, $ExpectedCode, $ExpectedMessage)
