@@ -171,6 +171,9 @@ function Get-WsusServer {
     $script:testSubscription | Add-Member -MemberType ScriptMethod -Name GetUpdateClassifications -Value {
         Write-TestOperation 'selectedClassifications'
         if ($env:WSUS_APPROVER_TEST_SCENARIO -like 'op*') {
+            if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseClassificationAfterRefresh') {
+                return ,@($script:classification, [pscustomobject]@{ Id = [guid]'5c9376ab-8ce6-464a-b136-22113dd69801' })
+            }
             return ,@($script:classification)
         }
         if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'classificationPermissionFailure') {
@@ -201,7 +204,8 @@ function Get-WsusServer {
             if ($scenario -like 'opRerun*' -and $null -ne $script:fixtureUpdate) {
                 return ,@($script:fixtureUpdate)
             }
-            $title = if ($scenario -match 'Decline|Needed|Unknown|Approved|MissingStatus|Stale|Expired|Review|Superseded|Infrastructure') {
+            $title = if ($scenario -notlike 'opLicense*' -and
+                $scenario -match 'Decline|Needed|Unknown|Approved|MissingStatus|Stale|Expired|Review|Superseded|Infrastructure') {
                 'Update Preview for Windows 11'
             }
             else {
@@ -218,6 +222,7 @@ function Get-WsusServer {
                 IsApproved = ($scenario -eq 'opApproved')
                 HasStaleUpdateApprovals = ($scenario -eq 'opStale')
                 RequiresLicenseAgreementAcceptance = ($scenario -match 'License')
+                WasRefreshed = $false
             }
             if ($scenario -eq 'opExpired') {
                 $update.PublicationState = [Microsoft.UpdateServices.Administration.PublicationState]::Expired
@@ -225,7 +230,12 @@ function Get-WsusServer {
             if ($scenario -eq 'opReview') {
                 $update.Title = ''
             }
-            $update | Add-Member ScriptMethod GetUpdateClassification { return $script:classification }
+            $update | Add-Member ScriptMethod GetUpdateClassification {
+                if ($this.WasRefreshed -and $env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseClassificationAfterRefresh') {
+                    return [pscustomobject]@{ Id = [guid]'5c9376ab-8ce6-464a-b136-22113dd69801' }
+                }
+                return $script:classification
+            }
             $update | Add-Member ScriptMethod GetUpdateCategories {
                 if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opUpgradeUnselected') {
                     return ,@([pscustomobject]@{
@@ -235,7 +245,13 @@ function Get-WsusServer {
                 }
                 return ,@($script:product)
             }
-            $update | Add-Member ScriptMethod GetRelatedUpdates { param($relationship) return ,@() }
+            $update | Add-Member ScriptMethod GetRelatedUpdates {
+                param($relationship)
+                if ($this.WasRefreshed -and $env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseBundleAfterRefresh') {
+                    return ,@([pscustomobject]@{ Id = 'child-update' })
+                }
+                return ,@()
+            }
             $update | Add-Member ScriptMethod GetSupportedUpdateLanguages {
                 $languages = New-Object System.Collections.Specialized.StringCollection
                 $null = $languages.Add('en-us')
@@ -245,6 +261,9 @@ function Get-WsusServer {
                 Write-TestOperation 'approvals'
                 if ($env:WSUS_APPROVER_TEST_SCENARIO -like '*MissingApproval') { return $null }
                 if ($env:WSUS_APPROVER_TEST_SCENARIO -like '*OtherGroupApproval') { return ,@('existing decision') }
+                if ($this.WasRefreshed -and $env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseApprovalAfterRefresh') {
+                    return ,@('new administrative decision')
+                }
                 return ,@()
             }
             $update | Add-Member ScriptMethod GetSummary {
@@ -274,7 +293,16 @@ function Get-WsusServer {
                     $this.RequiresLicenseAgreementAcceptance = $false
                 }
             }
-            $update | Add-Member ScriptMethod Refresh { Write-TestOperation 'refresh' }
+            $update | Add-Member ScriptMethod Refresh {
+                Write-TestOperation 'refresh'
+                $this.WasRefreshed = $true
+                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicenseExpiredAfterRefresh') {
+                    $this.PublicationState = [Microsoft.UpdateServices.Administration.PublicationState]::Expired
+                }
+                if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opLicensePolicyAfterRefresh') {
+                    $this.Title = 'Update Preview for Windows 11'
+                }
+            }
             $update | Add-Member ScriptMethod Approve {
                 param($action, $group)
                 Write-TestOperation ('approve-{0}-{1}' -f $action, $group.Name)
@@ -288,6 +316,10 @@ function Get-WsusServer {
     }
     $server | Add-Member ScriptMethod GetConfiguration {
         Write-TestOperation 'configuration'
+        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opReplicaConfigMissing') { return $null }
+        if ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opReplicaConfigInvalid') {
+            return [pscustomobject]@{ IsReplicaServer = 'unknown' }
+        }
         return [pscustomobject]@{ IsReplicaServer = ($env:WSUS_APPROVER_TEST_SCENARIO -eq 'opReplica') }
     }
     $server | Add-Member ScriptMethod GetComputerTargetGroups {
@@ -863,7 +895,7 @@ Describe 'WSUS-Approver prerequisite validation and diagnostics' {
             $result.Output | Should -Match 'Synchronization completed successfully'
             $result.Output | Should -Not -Match 'Are you sure'
             $result.Output | Should -Match 'policy declination=enabled'
-            ($result.Operations -join ',') | Should -Be 'subscription,status,history,status,start,status,history,subscription,selectedCategories,selectedClassifications,GetUpdates'
+            ($result.Operations -join ',') | Should -Be 'subscription,configuration,status,history,status,start,status,history,subscription,selectedCategories,selectedClassifications,GetUpdates'
         }
 
         It 'supports native WhatIf, reports the existing-catalogue limitation, and never starts synchronization' {
@@ -2084,7 +2116,9 @@ namespace Microsoft.UpdateServices.Administration {
         It 'rejects <Scenario> before synchronization' -TestCases @(
             @{ Scenario = 'opMissingGroup' },
             @{ Scenario = 'opAmbiguousGroup' },
-            @{ Scenario = 'opReplica' }
+            @{ Scenario = 'opReplica' },
+            @{ Scenario = 'opReplicaConfigMissing' },
+            @{ Scenario = 'opReplicaConfigInvalid' }
         ) {
             param($Scenario)
             $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
@@ -2094,6 +2128,24 @@ namespace Microsoft.UpdateServices.Administration {
             $result.ExitCode | Should -Be 20 -Because $result.Output
             $result.Operations | Should -Not -Contain 'start'
             $result.Operations | Should -Not -Contain 'GetUpdates'
+        }
+
+        It 'rejects <Scenario> before decline-only processing' -TestCases @(
+            @{ Scenario = 'opReplica' },
+            @{ Scenario = 'opReplicaConfigMissing' },
+            @{ Scenario = 'opReplicaConfigInvalid' }
+        ) {
+            param($Scenario)
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64')
+
+            $result.ExitCode | Should -Be 20 -Because $result.Output
+            @($result.Operations | Where-Object { $_ -eq 'configuration' }).Count | Should -Be 1
+            $result.Operations | Should -Not -Contain 'start'
+            $result.Operations | Should -Not -Contain 'GetUpdates'
+            $result.Operations | Should -Not -Contain 'decline'
+            $result.Operations | Should -Not -Contain 'groups'
         }
 
         It 'rejects ApprovalGroup without AutoApprove before contacting WSUS' {
@@ -2124,6 +2176,7 @@ namespace Microsoft.UpdateServices.Administration {
 
             $result.ExitCode | Should -Be 0 -Because $result.Output
             $result.Operations | Should -Not -Contain 'license'
+            $result.Operations | Should -Not -Contain 'refresh'
             $result.Operations | Should -Not -Contain 'approve-Install-Pilot'
             $result.Output | Should -Match 'simulated=2'
             $result.Output | Should -Match 'separately simulated license acceptance'
@@ -2135,7 +2188,27 @@ namespace Microsoft.UpdateServices.Administration {
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot')
 
             $result.ExitCode | Should -Be 0 -Because $result.Output
-            ($result.Operations -join ',') | Should -Match 'license,refresh,approve-Install-Pilot'
+            ($result.Operations -join ',') | Should -Match 'license,refresh,approvals,approve-Install-Pilot'
+        }
+
+        It 'preserves <Scenario> after accepting a license when refreshed approval eligibility changes' -TestCases @(
+            @{ Scenario = 'opLicenseExpiredAfterRefresh'; Reason = 'expired' },
+            @{ Scenario = 'opLicensePolicyAfterRefresh'; Reason = 'Preview' },
+            @{ Scenario = 'opLicenseApprovalAfterRefresh'; Reason = 'Existing administrative approval decisions' },
+            @{ Scenario = 'opLicenseClassificationAfterRefresh'; Reason = 'classification is not permitted' },
+            @{ Scenario = 'opLicenseBundleAfterRefresh'; Reason = 'bundled or unavailable child updates' }
+        ) {
+            param($Scenario, $Reason)
+            $result = Invoke-WSUSApproverProcess -PowerShellPath $script:windowsPowerShellPath `
+                -Scenario $Scenario -ModulePath $script:fixtureModuleRoot `
+                -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot')
+
+            $result.ExitCode | Should -Be 0 -Because $result.Output
+            $result.Operations | Should -Contain 'license'
+            $result.Operations | Should -Contain 'refresh'
+            $result.Operations | Should -Not -Contain 'approve-Install-Pilot'
+            $result.Output | Should -Match ('Preserved .* after license acceptance: .*{0}' -f $Reason)
+            $result.Output | Should -Match 'evaluated=1; preserved=1; attempted=1; declined=0; approved=0; licenses accepted=1'
         }
 
         It 'does not approve when license acceptance remains unconfirmed' {
@@ -2155,7 +2228,7 @@ namespace Microsoft.UpdateServices.Administration {
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot', '-Confirm')
 
             $result.ExitCode | Should -Be 0 -Because $result.Output
-            ($result.Operations -join ',') | Should -Match 'license,refresh,approve-Install-Pilot'
+            ($result.Operations -join ',') | Should -Match 'license,refresh,approvals,approve-Install-Pilot'
         }
 
         It 'does not approve when approval confirmation is declined after license acceptance' {
@@ -2208,7 +2281,7 @@ namespace Microsoft.UpdateServices.Administration {
                 -Arguments @('-AllowedCategories', 'X64', '-NoSync', '-AutoApprove', '-ApprovalGroup', 'Pilot')
 
             $result.ExitCode | Should -Be 51 -Because $result.Output
-            ($result.Operations -join ',') | Should -Match 'license,refresh,approve-Install-Pilot'
+            ($result.Operations -join ',') | Should -Match 'license,refresh,approvals,approve-Install-Pilot'
             $result.Output | Should -Match 'licenses accepted=1; simulated=0; skipped=0; failed=1'
         }
 

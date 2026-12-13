@@ -59,7 +59,8 @@
 
 .PARAMETER ApprovalGroup
     Explicit WSUS computer group name. Required with AutoApprove; must resolve
-    uniquely and may not be specified without AutoApprove.
+    uniquely and may not be specified without AutoApprove. WSUS inheritance
+    can extend the approval's effective deployment to descendant groups.
 
 .PARAMETER IncludeUpgrades
     Permit eligible upgrades to be approved; requires AutoApprove and an
@@ -890,14 +891,6 @@ function Get-UpdatePolicyFinding {
 function Get-ApprovalTarget {
     param ($Wsus, [string]$Name)
 
-    $configuration = $Wsus.GetConfiguration()
-    if ($null -eq $configuration -or $configuration.IsReplicaServer -isnot [bool]) {
-        throw (New-ExitCodeException -ExitCode 20 -Message 'WSUS replica configuration is unavailable.')
-    }
-    if ($configuration.IsReplicaServer) {
-        throw (New-ExitCodeException -ExitCode 20 -Message 'Automatic approval is unavailable on a replica WSUS server.')
-    }
-
     $groups = $Wsus.GetComputerTargetGroups()
     if ($null -eq $groups) {
         throw (New-ExitCodeException -ExitCode 20 -Message 'WSUS did not return the approval groups.')
@@ -1102,6 +1095,39 @@ function Invoke-WsusUpdateProcessing {
                     if ($update.RequiresLicenseAgreementAcceptance -isnot [bool] -or $update.RequiresLicenseAgreementAcceptance) {
                         $Counts.Failed++
                         throw 'License acceptance could not be confirmed after refreshing the update.'
+                    }
+
+                    $refreshedFinding = Get-UpdatePolicyFinding -Update $update -Selection $Selection -Policy $Policy
+                    if ($null -eq $refreshedFinding -or $refreshedFinding.Status -notin @('Excluded', 'NoExclusion', 'Review')) {
+                        throw ('Invalid policy finding for update {0} after license acceptance.' -f $identity)
+                    }
+                    if ($refreshedFinding.Status -ne 'NoExclusion') {
+                        $Counts.Preserved++
+                        $refreshedReason = $refreshedFinding.Reasons -join ' '
+                        Log ('Preserved {0} after license acceptance: {1}' -f $identity, $refreshedReason) -ForegroundColor Yellow
+                        continue
+                    }
+
+                    $approvalReason = Get-UpdateApprovalSafety -Update $update
+                    if ($approvalReason) {
+                        $Counts.Preserved++
+                        Log ('Preserved {0} after license acceptance: {1}' -f $identity, $approvalReason) -ForegroundColor Yellow
+                        continue
+                    }
+
+                    $classification = $update.GetUpdateClassification()
+                    if ($null -eq $classification -or $classification.Id -isnot [guid] -or
+                        $classification.Id.ToString() -notin $permitted) {
+                        $Counts.Preserved++
+                        Log ('Preserved {0} after license acceptance: classification is not permitted for automatic approval.' -f $identity) -ForegroundColor Yellow
+                        continue
+                    }
+
+                    $children = $update.GetRelatedUpdates('UpdatesBundledByThisUpdate')
+                    if ($children -isnot [System.Collections.IList] -or $children.Count -gt 0) {
+                        $Counts.Preserved++
+                        Log ('Preserved {0} after license acceptance: bundled or unavailable child updates require review.' -f $identity) -ForegroundColor Yellow
+                        continue
                     }
                 }
                 else {
@@ -1377,6 +1403,14 @@ function Invoke-WSUSApprover {
             }
 
             throw
+        }
+
+        $configuration = $wsus.GetConfiguration()
+        if ($null -eq $configuration -or $configuration.IsReplicaServer -isnot [bool]) {
+            throw (New-ExitCodeException -ExitCode 20 -Message 'WSUS replica configuration is unavailable.')
+        }
+        if ($configuration.IsReplicaServer) {
+            throw (New-ExitCodeException -ExitCode 20 -Message 'Update processing is unavailable on a replica WSUS server.')
         }
 
         $group = $null

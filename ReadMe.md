@@ -336,11 +336,13 @@ and therefore be preserved. Run WSUS maintenance independently and coordinate
 concurrent administrative changes; WSUS does not provide a transaction around
 these reads and writes.
 
-With `-AutoApprove`, the named `-ApprovalGroup` must resolve uniquely before
-synchronization; replica servers cannot approve locally. No group, including
-All Computers, is selected implicitly. Only published active updates with a
-confirmed subscription match, `NoExclusion`, a permitted classification and
-no existing or stale approval are candidates. The original classification set
+Replica servers cannot be used for local update processing; the script checks
+this before synchronization in both decline-only and approval runs. With
+`-AutoApprove`, the named `-ApprovalGroup` must resolve uniquely before
+synchronization. No group, including All Computers, is selected implicitly.
+Only published active updates with a confirmed subscription match,
+`NoExclusion`, a permitted classification and no existing or stale approval
+are candidates. The original classification set
 is identified by [WSUS classification GUID](https://learn.microsoft.com/en-us/powershell/module/updateservices/get-wsusclassification?view=windowsserver2025-ps):
 Critical Updates, Definition Updates, Drivers, Feature
 Packs, Security Updates, Service Packs, Tools, Update Rollups and Updates.
@@ -349,15 +351,17 @@ category, language and group checks. Upgrade approvals can change client OS
 versions; select products and groups carefully. Bundled updates are preserved
 because approving a bundle also approves its children.
 
-WSUS group approvals can be inherited and can interact across groups. To avoid
-changing existing installation, removal, deadline or other decisions, this
-script preserves an update if it finds an existing approval in any group.
-This intentionally conservative rule can skip otherwise approvable updates.
+The script creates an approval only for the explicitly selected group, but
+native WSUS inheritance can extend its effective deployment to descendant
+groups. Group approvals can also interact across groups. To avoid changing
+existing installation, removal, deadline or other decisions, the script
+preserves an update if it finds an existing approval in any group. This
+intentionally conservative rule can skip otherwise approvable updates.
 An eligible update requiring a license is accepted only with `-AutoApprove`
-and separate `ShouldProcess` authorization; the script refreshes the update
-and requires confirmation that acceptance is no longer required before
-approving. A denied or failed license acceptance prevents approval. Review
-applicable license terms before enabling unattended automatic approval.
+and separate `ShouldProcess` authorization; the script refreshes the update,
+confirms acceptance is no longer required, and rechecks approval eligibility
+before approving. A denied or failed license acceptance prevents approval.
+Review applicable license terms before enabling unattended automatic approval.
 
 ## Runtime requirements and diagnostics
 
