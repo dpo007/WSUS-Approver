@@ -10,6 +10,54 @@ WSUS-Approver manages update policy by approving and declining updates. It does 
 
 Use native WSUS cleanup or a complementary maintenance tool separately when server maintenance is needed. The `-DeclineOnly` option skips approvals; it does not enable or perform deletion.
 
+## Runtime requirements and diagnostics
+
+Run WSUS-Approver on Windows with **64-bit Windows PowerShell 5.1 Desktop** and the
+WSUS Administration Console's `UpdateServices` PowerShell module. PowerShell 7,
+other PowerShell editions or versions, non-Windows systems, and 32-bit processes
+are rejected before any WSUS-specific type or API is used. The script does not
+relaunch itself; start it explicitly with 64-bit `powershell.exe`.
+
+The script attempts to create a uniquely named log in its root `logs` directory
+before checking runtime prerequisites. It records the detected OS,
+PowerShell edition and version, process architecture, failure details,
+remediation guidance, and final exit code. Failures are also written to the
+PowerShell error stream. If the log cannot be created or written, diagnostics
+fall back to standard error; ensure the account running the script can write to
+the `logs` directory.
+
+WSUS connection and permission checks use the `UpdateServices` module and
+read-only server operations. The script does not perform a write to test
+permissions. For access failures, use an account with the required WSUS
+administration rights. For module failures, install or repair the WSUS
+Administration Console on the computer running the script.
+
+### Exit codes
+
+| Code | Meaning | Status |
+| ---- | ------- | ------ |
+| 0 | Completed successfully | Implemented |
+| 1 | Unexpected failure | Implemented |
+| 10 | Unsupported operating system | Implemented |
+| 11 | Unsupported PowerShell edition | Implemented |
+| 12 | Unsupported PowerShell version | Implemented |
+| 13 | Unsupported process architecture | Implemented |
+| 14 | `UpdateServices` module unavailable | Implemented |
+| 15 | `UpdateServices` module failed to import | Implemented |
+| 20 | Invalid WSUS parameter configuration | Implemented |
+| 30 | WSUS connection failure | Implemented |
+| 31 | WSUS permission failure | Implemented |
+| 40 | Synchronization failure | Implemented |
+| 41 | Synchronization timeout | Reserved for a future issue; timeout handling is not implemented |
+| 50 | Update processing failure before a mutation was attempted | Implemented |
+| 51 | Update processing failure after a mutation was attempted | Implemented |
+
+PowerShell parameter-binding errors (for example, a non-numeric `-Port` value)
+occur before the script body runs. PowerShell reports those errors directly;
+they cannot be recorded by the script's startup logger or assigned one of its
+standardized exit codes. Code 20 applies to invalid values that reach the
+script's own configuration validation.
+
 ### **Original Script Source:**
 
 - **File Name:** `wsus-approval.ps1`
